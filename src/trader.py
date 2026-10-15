@@ -13,6 +13,7 @@ from .instrument import (
     _is_spot_coin, _round_size, _coin_dex, _order_type_and_px,
     _extract_order_error, _route_order_error,
     get_sz_decimals, get_max_leverage, get_only_isolated,
+    isolated_margin_topup,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,32 @@ def _order_rests(api_url: str, my_address: str, spec: dict, px: float) -> bool:
             if px <= 0 or abs(o["limit_px"] - px) <= tol:
                 return True
     return False
+
+
+def _margin_topped_up(api_url: str, my_address: str, coin: str, floor: float) -> bool:
+    """驗證補 isolated 保證金是否已送達：偏向『假設已送達』（重補 = 重複搬錢）。
+    只有讀到部位、且該部位 margin_used 仍 < floor 時才回 False（→ 允許重送）。
+    部位不存在（已被平／清算）或無法查詢一律回 True。"""
+    if not (api_url and my_address):
+        return True
+    try:
+        from .monitor import get_my_state
+        pos = get_my_state(api_url, my_address)["positions"].get(coin)
+        if not pos:
+            return True
+        return float(pos.get("margin_used", 0) or 0) >= floor
+    except Exception:
+        return True
+
+
+def _needs_isolated_decrease(held: Optional[dict], leverage: int) -> bool:
+    """我方已持有 isolated 部位、且要調到比持有值更低的槓桿 → 需要先補保證金。"""
+    if not held or held.get("leverage_type") != "isolated":
+        return False
+    try:
+        return int(held.get("leverage", 0) or 0) > int(leverage)
+    except (TypeError, ValueError):
+        return False
 
 
 # 查不到標的最大槓桿時的後備倍率
@@ -156,9 +183,51 @@ class Trader:
             self._lev_fail_until[coin] = time.time() + _LEV_FAIL_TTL
             return False
 
-    def prepare_entry(self, coin: str, leverage: int, is_cross: bool, what: str = "進場") -> bool:
+    def ensure_isolated_margin(self, coin: str, leverage: int, held: dict,
+                               my_address: str = "", api_url: str = "") -> bool:
+        """調降 isolated 槓桿前，把部位保證金補到 ≥ notional/新槓桿（＋緩衝）。
+        交易所規則：isolated 調降 = 要往部位搬保證金；unified 帳戶下 updateLeverage 不會
+        自動從 spot 拉錢，updateIsolatedMargin 會（2026-10-15 實證）。
+        回 False = 補失敗（已告警），呼叫端必須視同槓桿設定失敗（不進場＋退避）。"""
+        need = isolated_margin_topup(held.get("notional", 0), held.get("margin_used", 0), leverage)
+        if need <= 0:
+            return True
+        if not self.live_trading:
+            logger.info(f"[DRY RUN] 補 {coin} isolated 保證金 ${need:.2f}（調降至 {leverage}x）")
+            return True
+        floor = float(held.get("margin_used", 0) or 0) + need * 0.9
+        verify = lambda: _margin_topped_up(api_url, my_address, coin, floor)
+        detail = f"{coin} 調降至 {leverage}x"
+        try:
+            result = self.exchange.update_isolated_margin(need, coin, _verify=verify)
+            if isinstance(result, dict) and result.get("status") == "err":
+                err = result.get("response", "")
+                logger.error(f"補 {coin} isolated 保證金 ${need:.2f} 失敗: {err}")
+                tg.alert_error("補保證金失敗", detail, f"需補 ${need:.2f}（spot 可用餘額可能不足）: {err}")
+                return False
+            logger.info(f"補 {coin} isolated 保證金 ${need:.2f}（調降至 {leverage}x）: {result}")
+            return True
+        except Exception as e:
+            logger.error(f"補 {coin} isolated 保證金 ${need:.2f} 失敗: {e}")
+            tg.alert_error("補保證金失敗", detail, f"需補 ${need:.2f}: {e}")
+            return False
+
+    def prepare_entry(self, coin: str, leverage: int, is_cross: bool, what: str = "進場",
+                      held: Optional[dict] = None, my_address: str = "", api_url: str = "") -> bool:
         """進場前設定槓桿的唯一閘門。cross：設定失敗只影響保證金，放行；
-        isolated：槓桿決定清算價，設定失敗就不准進場（回 False，呼叫端必須跳過）。"""
+        isolated：槓桿決定清算價，設定失敗就不准進場（回 False，呼叫端必須跳過）。
+        held：我方已持有該標的的部位 dict（monitor 格式，含 leverage/leverage_type/notional/
+        margin_used），調降 isolated 槓桿時先補保證金；無部位傳 None。"""
+        if not is_cross and _needs_isolated_decrease(held, leverage):
+            if self._lev_set.get(coin) == (leverage, is_cross):
+                return True                                   # 已設過同值 → 不必補、不必再設
+            if time.time() < self._lev_fail_until.get(coin, 0):
+                logger.debug(f"{coin} 槓桿/補保證金近期失敗，退避中不重試")
+                return False
+            if not self.ensure_isolated_margin(coin, leverage, held, my_address, api_url):
+                self._lev_fail_until[coin] = time.time() + _LEV_FAIL_TTL
+                logger.error(f"[SKIP] {coin} 補 isolated 保證金失敗，跳過{what}")
+                return False
         ok = self.set_leverage(coin, leverage, is_cross)
         if ok or is_cross:
             return True
@@ -169,7 +238,8 @@ class Trader:
                       leverage: int, is_cross: bool,
                       entry_px: float = 0, scale: float = 0,
                       trader_account: float = 0,
-                      my_address: str = "", api_url: str = "") -> Optional[dict]:
+                      my_address: str = "", api_url: str = "",
+                      held: Optional[dict] = None) -> Optional[dict]:
         # 現貨標的不支援跟單
         if _is_spot_coin(coin):
             logger.info(f"[SKIP] {coin} 是現貨標的，跳過跟單")
@@ -191,7 +261,8 @@ class Trader:
                            notional, scale, trader_account)
             return {"status": "dry_run"}
 
-        if not self.prepare_entry(coin, leverage, is_cross, "開倉"):
+        if not self.prepare_entry(coin, leverage, is_cross, "開倉",
+                                  held=held, my_address=my_address, api_url=api_url):
             return None
         verify = lambda: _position_exists(api_url, my_address, coin)
         try:
@@ -290,7 +361,8 @@ class Trader:
                         trader_account: float = 0,
                         unrealized_pnl: float = 0.0,
                         my_address: str = "",
-                        api_url: str = "") -> None:
+                        api_url: str = "",
+                        held: Optional[dict] = None) -> None:
         """
         調整倉位大小或方向。
         處理三種情況：
@@ -331,7 +403,8 @@ class Trader:
             self.open_position(coin, is_buy, diff, leverage, is_cross,
                                entry_px=entry_px, scale=scale,
                                trader_account=trader_account,
-                               my_address=my_address, api_url=api_url)
+                               my_address=my_address, api_url=api_url,
+                               held=held)
         else:
             # 部分平倉
             reduce_size = abs(diff)
