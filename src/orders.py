@@ -87,7 +87,8 @@ def _build_desired(trader: Trader, target_orders: list, scale: float,
       - skipped_spot：現貨標的（不支援跟單）被跳過的 [coin]
       - skipped_protected：保護（抗單/清算冷卻）下拒絕補倉(非 reduce-only)被跳過的 [coin]
     現貨單先排除避免下單錯誤；受保護標的的補倉單(非 reduce-only)排除、但保留其減倉/止盈止損單。
-    每張 spec 帶 target_leverage（目標在該標的的部位槓桿，無部位=0），供 isolated 標的設槓桿用。
+    每張 spec 帶 target_leverage（目標在該標的的部位槓桿，無部位=0）、held_leverage 與 held_pos
+    （我方已持有部位的 dict，無則 None），供 isolated 標的設槓桿／調降前補保證金用。
     """
     protected = protected or set()
     my_positions = my_positions or {}
@@ -129,6 +130,7 @@ def _build_desired(trader: Trader, target_orders: list, scale: float,
             "order_type_name": o["order_type_name"],
             "target_leverage": (target_positions.get(coin) or {}).get("leverage", 0),
             "held_leverage": held_isolated_leverage(my_positions.get(coin)),
+            "held_pos": my_positions.get(coin),   # 調降 isolated 槓桿前補保證金用（notional/margin_used 同源）
         })
     return desired, skipped_small, skipped_spot, skipped_protected
 
@@ -190,9 +192,10 @@ def _plan(desired: list, my_orders: list) -> tuple:
     return modifies, to_place, to_cancel, matched
 
 
-def _set_entry_leverage(trader: Trader, desired: dict) -> bool:
+def _set_entry_leverage(trader: Trader, desired: dict, my_address: str = "", api_url: str = "") -> bool:
     """進場單（非 reduce-only）下單前設定名目槓桿。回 False 表示 isolated 槓桿設定失敗、
-    這張單不得掛出（呼叫端必須跳過）。cross 用 max；isolated 跟目標／持有上限／預設。"""
+    這張單不得掛出（呼叫端必須跳過）。cross 用 max；isolated 跟目標／持有上限／預設，
+    調降時先補保證金（見 Trader.prepare_entry）。位址供補保證金的送達驗證使用。"""
     if desired["reduce_only"]:
         return True
     coin = desired["coin"]
@@ -201,6 +204,9 @@ def _set_entry_leverage(trader: Trader, desired: dict) -> bool:
         trader.entry_leverage(coin, desired.get("target_leverage", 0), desired.get("held_leverage", 0)),
         trader.entry_is_cross(coin),
         "掛單",
+        held=desired.get("held_pos"),
+        my_address=my_address,
+        api_url=api_url,
     )
 
 
@@ -227,7 +233,7 @@ def _reconcile_orders(trader: Trader, api_url: str, my_address: str,
         if now < _modify_fail_until.get(coin, 0):
             fallback.append((oid, coin, spec))      # 近期失敗過 → 直接退回 cancel+place
             continue
-        if not _set_entry_leverage(trader, spec):
+        if not _set_entry_leverage(trader, spec, my_address=my_address, api_url=api_url):
             # isolated 槓桿設定失敗：舊單若留在場上會以過期倍率成交，退回取消（步驟 3 重掛時會再被閘門擋）
             fallback.append((oid, coin, spec))
             continue
@@ -251,7 +257,7 @@ def _reconcile_orders(trader: Trader, api_url: str, my_address: str,
     # ── 3. 後掛新單（目標新增的 + 改單退回的）保證金已釋放 ──────
     placed = 0
     for d in to_place + [spec for _oid, _coin, spec in fallback]:
-        if not _set_entry_leverage(trader, d):
+        if not _set_entry_leverage(trader, d, my_address=my_address, api_url=api_url):
             continue
         ok, _ = trader.place_order(d, my_address=my_address, api_url=api_url)
         if ok:
@@ -271,7 +277,7 @@ def _reconcile_orders(trader: Trader, api_url: str, my_address: str,
                 if trader.cancel_one(m["coin"], m["oid"]):
                     cancelled += 1
             for d in missing:                    # 再補缺
-                if not _set_entry_leverage(trader, d):
+                if not _set_entry_leverage(trader, d, my_address=my_address, api_url=api_url):
                     continue
                 ok, _ = trader.place_order(d, my_address=my_address, api_url=api_url)
                 if ok:

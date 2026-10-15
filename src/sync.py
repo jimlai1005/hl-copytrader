@@ -194,6 +194,7 @@ def sync_positions(
                     entry_px=mid_px, scale=scale, trader_account=trader_account_value,
                     unrealized_pnl=my_pos.get("unrealized_pnl", 0),
                     my_address=my_address, api_url=api_url,
+                    held=my_pos,
                 )
                 actions.append({
                     "action": "adjust", "coin": coin,

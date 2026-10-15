@@ -249,3 +249,92 @@ def test_margin_topped_up_verify_semantics(monkeypatch):
     monkeypatch.setattr(mon, "get_my_state", boom)
     assert trader_mod._margin_topped_up("api", ME, "xyz:DELL", 29.0) is True    # 查不到 → 假設已送達
     assert trader_mod._margin_topped_up("", "", "xyz:DELL", 29.0) is True       # 缺位址 → 假設已送達
+
+
+# ── Task 3：orders / sync 接線 ───────────────────────────────────
+from src import orders, sync
+
+
+def _target_order(coin="xyz:DELL", px=483.0):
+    return {"coin": coin, "is_buy": True, "size": 40.0, "limit_px": px, "trigger_px": 0.0,
+            "reduce_only": False, "is_trigger": False, "tpsl": None, "is_market": False,
+            "tif": "Gtc", "order_type_name": "Limit"}
+
+
+def test_build_desired_carries_held_pos(dry_trader):
+    dry_trader._sz_dec["xyz:DELL"] = 2
+    held = _held(4)
+    desired, *_ = orders._build_desired(dry_trader, [_target_order()], 0.0015,
+                                        my_positions={"xyz:DELL": held},
+                                        target_positions={"xyz:DELL": {"leverage": 1}})
+    assert desired[0]["held_pos"] is held
+    assert desired[0]["held_leverage"] == 4 and desired[0]["target_leverage"] == 1
+
+
+def test_build_desired_held_pos_none_without_position(dry_trader):
+    dry_trader._sz_dec["xyz:DELL"] = 2
+    desired, *_ = orders._build_desired(dry_trader, [_target_order()], 0.0015,
+                                        my_positions={}, target_positions={})
+    assert desired[0]["held_pos"] is None
+
+
+def test_set_entry_leverage_forwards_held_and_address(monkeypatch, dry_trader):
+    dry_trader._sz_dec["xyz:DELL"] = 2
+    seen = {}
+    monkeypatch.setattr(dry_trader, "prepare_entry", lambda coin, lev, is_cross, what, **kw: seen.update(kw) or True)
+    held = _held(4)
+    spec = {"coin": "xyz:DELL", "reduce_only": False, "target_leverage": 1, "held_leverage": 4, "held_pos": held}
+    assert orders._set_entry_leverage(dry_trader, spec, my_address=ME, api_url="api") is True
+    assert seen["held"] is held and seen["my_address"] == ME and seen["api_url"] == "api"
+
+
+def test_set_entry_leverage_tolerates_legacy_spec(monkeypatch, dry_trader):
+    dry_trader._sz_dec["xyz:DELL"] = 2
+    seen = {}
+    monkeypatch.setattr(dry_trader, "prepare_entry", lambda coin, lev, is_cross, what, **kw: seen.update(kw) or True)
+    spec = {"coin": "xyz:DELL", "reduce_only": False, "target_leverage": 0, "held_leverage": 0}   # 舊格式無 held_pos
+    assert orders._set_entry_leverage(dry_trader, spec) is True
+    assert seen["held"] is None
+
+
+def test_reconcile_passes_address_to_gate_on_all_three_paths(monkeypatch):
+    """改單前、重掛、驗證重試補缺三條路徑都帶位址（否則 verify 退化為『假設已送達』）。"""
+    ex = TopupExchange()
+    ex.modify_order = lambda *a, **k: ex.calls.append(("modify_order",)) or {"status": "ok", "response": {"data": {"statuses": [{}]}}}
+    ex.cancel = lambda coin, oid: ex.calls.append(("cancel",)) or {"status": "ok"}
+    ex.order = lambda *a, **k: ex.calls.append(("order",)) or {"status": "ok", "response": {"data": {"statuses": [{"resting": {"oid": 9}}]}}}
+    t = _live(ex, monkeypatch)
+    seen = []
+    real = t.prepare_entry
+    monkeypatch.setattr(t, "prepare_entry", lambda coin, lev, is_cross, what, **kw: seen.append((what, kw.get("my_address"), kw.get("api_url"))) or real(coin, lev, is_cross, what, **kw))
+    monkeypatch.setattr(telegram, "alert_order_sync_failed", lambda *a, **k: None)
+    monkeypatch.setattr(orders, "get_my_open_orders", lambda api, addr: [])     # 驗證永遠「缺少」→ 走重試補缺
+    monkeypatch.setattr(orders.time, "sleep", lambda s: None)
+    monkeypatch.setattr(orders, "_modify_fail_until", {})
+    spec_mod = {**_target_order(px=483.0), "size": 0.06, "target_leverage": 1, "held_leverage": 4, "held_pos": _held(4)}
+    spec_new = {**_target_order(px=453.0), "size": 0.06, "target_leverage": 1, "held_leverage": 4, "held_pos": _held(4)}
+    mine = [{"coin": "xyz:DELL", "is_buy": True, "reduce_only": False, "is_trigger": False,
+             "limit_px": 490.0, "trigger_px": 0.0, "size": 0.06, "oid": 7, "tpsl": None, "is_market": False}]
+    orders._reconcile_orders(t, "api", ME, [spec_mod, spec_new], mine)
+    assert seen and all(addr == ME and api == "api" for _w, addr, api in seen)
+    assert {w for w, *_ in seen} == {"掛單"}
+    assert len(seen) >= 3                                                     # 改單前 + 新掛 + 重試補缺
+
+
+def test_safety_net_add_passes_held_pos(monkeypatch, dry_trader):
+    monkeypatch.setattr(trader_mod, "ISOLATED_ORDER_LEVERAGE", 4)
+    monkeypatch.setattr(sync, "get_mid_price", lambda api, coin: 500.0)
+    monkeypatch.setattr(sync, "SIZE_TOLERANCE", 0.05)
+    dry_trader._sz_dec["xyz:DELL"] = 2
+    seen = {}
+    monkeypatch.setattr(dry_trader, "adjust_position",
+                        lambda coin, cur, tgt, cs, ts, leverage, is_cross, **kw: seen.update(kw, leverage=leverage))
+    tgt = {"coin": "xyz:DELL", "dex": "xyz", "side": "long", "size": 80.0, "entry_px": 500.0,
+           "leverage": 1, "leverage_type": "isolated", "notional": 40000.0, "unrealized_pnl": 0.0}
+    mine = _held(4)
+    sync.sync_positions("api", dry_trader,
+                        {"account_value": 1000.0, "failed_dexs": set(), "positions": {"xyz:DELL": tgt}},
+                        {"account_value": 1000.0, "positions": {"xyz:DELL": mine}},
+                        scale=0.0015, my_address=ME)                      # 目標 0.12 vs 我 0.06 → 加倉
+    assert seen["held"] is mine
+    assert seen["leverage"] == 1                                          # min(目標 1, 持有 4)
