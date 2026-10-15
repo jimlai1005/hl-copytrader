@@ -68,8 +68,8 @@ def run(fn, *, what, idempotent, verify=None, attempts=None,
 
 class ResilientExchange:
     """包住 SDK Exchange，所有交易寫入經此分類。Trader 只持有這個包裝物件。
-    冪等/ reduce-only → 直接重試；market_open / 非 reduce-only 掛單 → 驗證後重試
-    （由呼叫端以 _verify 提供驗證）；modify_order → 不重試（已自帶 cancel→重掛 退回）。"""
+    冪等/ reduce-only → 直接重試；market_open / 非 reduce-only 掛單 / 補 isolated 保證金 →
+    驗證後重試（由呼叫端以 _verify 提供驗證）；modify_order → 不重試（已自帶 cancel→重掛 退回）。"""
 
     def __init__(self, exchange):
         self._ex = exchange
@@ -97,6 +97,11 @@ class ResilientExchange:
         return run(lambda: self._ex.order(*a, reduce_only=reduce_only, **k),
                    what="掛單", idempotent=idem,
                    verify=(None if idem else _verify))
+
+    # 補 isolated 保證金：非冪等（重送 = 重複補錢）→ 驗證後重試（無 _verify 則只跑一次）
+    def update_isolated_margin(self, *a, _verify=None, **k):
+        return run(lambda: self._ex.update_isolated_margin(*a, **k),
+                   what="補 isolated 保證金", idempotent=False, verify=_verify)
 
     # 已自帶 cancel→重掛 退回機制 → 不加重試
     def modify_order(self, *a, **k):

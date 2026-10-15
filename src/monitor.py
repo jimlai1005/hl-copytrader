@@ -51,6 +51,7 @@ def _parse_positions(data: dict, dex: str = "") -> dict:
             "leverage": lev_info.get("value", 1),
             "leverage_type": lev_info.get("type", "cross"),
             "notional": float(pos.get("positionValue") or 0),
+            "margin_used": float(pos.get("marginUsed") or 0),
             "unrealized_pnl": float(pos.get("unrealizedPnl") or 0),
         }
     return positions

@@ -114,3 +114,30 @@ def held_isolated_leverage(pos) -> int:
         return int(pos.get("leverage", 0) or 0)
     except (TypeError, ValueError):
         return 0
+
+
+# ── 調降 isolated 槓桿前的保證金補額 ──────────────────────────────
+# 交易所規則：isolated 部位要調低槓桿，部位保證金必須先 ≥ notional/新槓桿，
+# 缺的要從子帳本自由餘額搬進去；unified 帳戶下 updateLeverage 不會自動從 spot 拉錢，
+# 但 updateIsolatedMargin 會（2026-10-15 實證）。
+ISOLATED_MARGIN_BUFFER_USD = 1.5    # 固定緩衝，吸收 mark 價在讀取→送出之間的小波動
+ISOLATED_MARGIN_BUFFER_PCT = 0.02   # 大部位改用比例緩衝（取兩者較大）
+
+
+def isolated_margin_topup(notional: float, margin_used: float, new_leverage: int) -> float:
+    """調降 isolated 槓桿到 new_leverage 前，需要補進部位的保證金（USD，2 位小數）。
+    回 0.0 表示不必補（已足夠、或輸入無效）。notional 與 margin_used 必須來自同一次
+    clearinghouseState 讀取（同源同基準）。"""
+    try:
+        notional = float(notional or 0.0)
+        margin_used = float(margin_used or 0.0)
+        new_leverage = int(new_leverage or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if notional <= 0 or new_leverage <= 0:
+        return 0.0
+    required = notional / new_leverage
+    if margin_used >= required:
+        return 0.0
+    buffer = max(ISOLATED_MARGIN_BUFFER_USD, required * ISOLATED_MARGIN_BUFFER_PCT)
+    return round(required - margin_used + buffer, 2)
