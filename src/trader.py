@@ -53,9 +53,21 @@ def _order_rests(api_url: str, my_address: str, spec: dict, px: float) -> bool:
     return False
 
 
+def _isolated_collateral(pos: Optional[dict]) -> float:
+    """isolated 部位的本金抵押 = margin_used − unrealized_pnl。
+    交易所的 marginUsed（= rawUsd + positionValue）含未實現損益、隨標記價變動；
+    扣掉 upnl 後只隨搬錢／成交／資金費變動，可當送達驗證的價格不變量。"""
+    if not pos:
+        return 0.0
+    try:
+        return float(pos.get("margin_used", 0) or 0) - float(pos.get("unrealized_pnl", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _margin_topped_up(api_url: str, my_address: str, coin: str, floor: float) -> bool:
     """驗證補 isolated 保證金是否已送達：偏向『假設已送達』（重補 = 重複搬錢）。
-    只有讀到部位、且該部位 margin_used 仍 < floor 時才回 False（→ 允許重送）。
+    只有讀到部位、且該部位抵押（margin_used − unrealized_pnl）仍 < floor 時才回 False（→ 允許重送）。
     部位不存在（已被平／清算）或無法查詢一律回 True。"""
     if not (api_url and my_address):
         return True
@@ -64,7 +76,7 @@ def _margin_topped_up(api_url: str, my_address: str, coin: str, floor: float) ->
         pos = get_my_state(api_url, my_address)["positions"].get(coin)
         if not pos:
             return True
-        return float(pos.get("margin_used", 0) or 0) >= floor
+        return _isolated_collateral(pos) >= floor
     except Exception:
         return True
 
@@ -195,7 +207,7 @@ class Trader:
         if not self.live_trading:
             logger.info(f"[DRY RUN] 補 {coin} isolated 保證金 ${need:.2f}（調降至 {leverage}x）")
             return True
-        floor = float(held.get("margin_used", 0) or 0) + need * 0.9
+        floor = _isolated_collateral(held) + need * 0.9   # 價格不變量基準（見 _isolated_collateral）
         verify = lambda: _margin_topped_up(api_url, my_address, coin, floor)
         detail = f"{coin} 調降至 {leverage}x"
         try:

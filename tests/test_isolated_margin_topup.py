@@ -338,3 +338,63 @@ def test_safety_net_add_passes_held_pos(monkeypatch, dry_trader):
                         scale=0.0015, my_address=ME)                      # 目標 0.12 vs 我 0.06 → 加倉
     assert seen["held"] is mine
     assert seen["leverage"] == 1                                          # min(目標 1, 持有 4)
+
+
+
+# ── Task 5：reviewer round 1 ────────────────────────────────────
+from src import resilience as resilience_mod
+
+
+def test_isolated_collateral_is_price_invariant():
+    # 同一部位、價格往下 5 元：margin_used 與 upnl 同步下降，抵押不變
+    before = _held(4, margin=6.96); before["unrealized_pnl"] = -0.86
+    after = dict(before, margin_used=6.96 - 5.0, unrealized_pnl=-0.86 - 5.0)
+    assert trader_mod._isolated_collateral(before) == pytest.approx(7.82)
+    assert trader_mod._isolated_collateral(after) == pytest.approx(7.82)
+    assert trader_mod._isolated_collateral({}) == 0.0
+
+
+def test_margin_topped_up_ignores_adverse_mark_move(monkeypatch):
+    """補了 24.59 且已送達，但驗證前價格跌了 5 元：舊門檻（margin_used 基準）會誤判未送達 → 重送。"""
+    import src.monitor as mon
+    landed = _held(4, margin=6.96 + 24.59 - 5.0); landed["unrealized_pnl"] = -0.86 - 5.0
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": landed}})
+    floor = (6.96 + 0.86) + 24.59 * 0.9                         # 抵押基準 + 0.9×need
+    assert trader_mod._margin_topped_up("api", ME, "xyz:DELL", floor) is True
+    not_landed = _held(4, margin=6.96 - 5.0); not_landed["unrealized_pnl"] = -0.86 - 5.0
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": not_landed}})
+    assert trader_mod._margin_topped_up("api", ME, "xyz:DELL", floor) is False
+
+
+def test_topup_transient_error_verified_landed_is_not_resent(monkeypatch):
+    """補保證金請求送達但回應遇連線重置：驗證讀到抵押已增加 → 不重送、視為成功、繼續調槓桿。"""
+    import src.monitor as mon
+    class Flaky(TopupExchange):
+        def update_isolated_margin(self, amount, name):
+            self.calls.append(("update_isolated_margin", amount, name))
+            raise ConnectionError("Connection reset by peer")
+    ex = Flaky()
+    t = _live(ex, monkeypatch)
+    monkeypatch.setattr(resilience_mod.time, "sleep", lambda s: None)
+    held = _held(4, margin=6.96); held["unrealized_pnl"] = -0.86
+    landed = _held(4, margin=6.96 + 24.59 - 3.0); landed["unrealized_pnl"] = -0.86 - 3.0   # 已送達＋價格小跌
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": landed}})
+    assert t.prepare_entry("xyz:DELL", 1, False, "掛單", held=held, my_address=ME, api_url="api") is True
+    assert _names(ex) == ["update_isolated_margin", "update_leverage"]    # 只補一次
+
+
+def test_topup_transient_error_not_landed_is_resent_then_fails_loud(monkeypatch):
+    import src.monitor as mon
+    class Flaky(TopupExchange):
+        def update_isolated_margin(self, amount, name):
+            self.calls.append(("update_isolated_margin", amount, name))
+            raise ConnectionError("Connection reset by peer")
+    alerts = []
+    ex = Flaky()
+    t = _live(ex, monkeypatch, alerts)
+    monkeypatch.setattr(resilience_mod.time, "sleep", lambda s: None)
+    held = _held(4, margin=6.96); held["unrealized_pnl"] = -0.86
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": dict(held)}})   # 未送達
+    assert t.prepare_entry("xyz:DELL", 1, False, "掛單", held=held, my_address=ME, api_url="api") is False
+    assert _names(ex) == ["update_isolated_margin"] * resilience_mod.RETRY_ATTEMPTS   # 驗證未送達才重送，共 3 次
+    assert alerts and alerts[0][0] == "補保證金失敗"
