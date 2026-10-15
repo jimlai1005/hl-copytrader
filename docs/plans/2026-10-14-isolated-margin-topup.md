@@ -891,16 +891,165 @@ Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>"
 
 ---
 
+## Task 5: 審查修正（reviewer round 1）`@inline`
+
+**背景**：reviewer 實跑變異測試後提出兩個 Warning（無 Critical）：
+
+- **W-1 `src/trader.py` `ensure_isolated_margin`**：送達驗證的門檻 `floor = margin_used + need*0.9` 建立在會隨標記價變動的數字上。主線程已用交易所快照核實：isolated 部位 `marginUsed == rawUsd + positionValue`（七檔全部吻合到 4 位小數），即 `marginUsed` 含未實現損益。斷線重試時若價格往不利方向移動超過 `0.1×need`，錢已送達但驗證回 False → `resilience.run` 重送 → 重複補錢（違反工程原則 #2）。價格不變量是 `margin_used − unrealized_pnl`（= 部位的本金抵押，只隨搬錢／成交／資金費變動，多空皆成立）。
+- **W-2 測試缺口**：拿掉 `_verify=verify` 或把 0.9 改成讓驗證恆 False 的值，189 個測試仍全綠。要補「暫時性錯誤 → 驗證已送達 → 不重送」與「未送達 → 重送」兩個測試。
+
+**Files:**
+- Modify: `src/trader.py`（`_margin_topped_up`、新 helper `_isolated_collateral`、`ensure_isolated_margin` 的 floor）
+- Test: `tests/test_isolated_margin_topup.py`（追加）
+
+- [ ] **Step 1: 追加失敗測試**
+
+檔尾追加：
+
+```python
+
+
+# ── Task 5：reviewer round 1 ────────────────────────────────────
+from src import resilience as resilience_mod
+
+
+def test_isolated_collateral_is_price_invariant():
+    # 同一部位、價格往下 5 元：margin_used 與 upnl 同步下降，抵押不變
+    before = _held(4, margin=6.96); before["unrealized_pnl"] = -0.86
+    after = dict(before, margin_used=6.96 - 5.0, unrealized_pnl=-0.86 - 5.0)
+    assert trader_mod._isolated_collateral(before) == pytest.approx(7.82)
+    assert trader_mod._isolated_collateral(after) == pytest.approx(7.82)
+    assert trader_mod._isolated_collateral({}) == 0.0
+
+
+def test_margin_topped_up_ignores_adverse_mark_move(monkeypatch):
+    """補了 24.59 且已送達，但驗證前價格跌了 5 元：舊門檻（margin_used 基準）會誤判未送達 → 重送。"""
+    import src.monitor as mon
+    landed = _held(4, margin=6.96 + 24.59 - 5.0); landed["unrealized_pnl"] = -0.86 - 5.0
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": landed}})
+    floor = (6.96 + 0.86) + 24.59 * 0.9                         # 抵押基準 + 0.9×need
+    assert trader_mod._margin_topped_up("api", ME, "xyz:DELL", floor) is True
+    not_landed = _held(4, margin=6.96 - 5.0); not_landed["unrealized_pnl"] = -0.86 - 5.0
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": not_landed}})
+    assert trader_mod._margin_topped_up("api", ME, "xyz:DELL", floor) is False
+
+
+def test_topup_transient_error_verified_landed_is_not_resent(monkeypatch):
+    """補保證金請求送達但回應遇連線重置：驗證讀到抵押已增加 → 不重送、視為成功、繼續調槓桿。"""
+    import src.monitor as mon
+    class Flaky(TopupExchange):
+        def update_isolated_margin(self, amount, name):
+            self.calls.append(("update_isolated_margin", amount, name))
+            raise ConnectionError("Connection reset by peer")
+    ex = Flaky()
+    t = _live(ex, monkeypatch)
+    monkeypatch.setattr(resilience_mod.time, "sleep", lambda s: None)
+    held = _held(4, margin=6.96); held["unrealized_pnl"] = -0.86
+    landed = _held(4, margin=6.96 + 24.59 - 3.0); landed["unrealized_pnl"] = -0.86 - 3.0   # 已送達＋價格小跌
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": landed}})
+    assert t.prepare_entry("xyz:DELL", 1, False, "掛單", held=held, my_address=ME, api_url="api") is True
+    assert _names(ex) == ["update_isolated_margin", "update_leverage"]    # 只補一次
+
+
+def test_topup_transient_error_not_landed_is_resent_then_fails_loud(monkeypatch):
+    import src.monitor as mon
+    class Flaky(TopupExchange):
+        def update_isolated_margin(self, amount, name):
+            self.calls.append(("update_isolated_margin", amount, name))
+            raise ConnectionError("Connection reset by peer")
+    alerts = []
+    ex = Flaky()
+    t = _live(ex, monkeypatch, alerts)
+    monkeypatch.setattr(resilience_mod.time, "sleep", lambda s: None)
+    held = _held(4, margin=6.96); held["unrealized_pnl"] = -0.86
+    monkeypatch.setattr(mon, "get_my_state", lambda api, addr: {"positions": {"xyz:DELL": dict(held)}})   # 未送達
+    assert t.prepare_entry("xyz:DELL", 1, False, "掛單", held=held, my_address=ME, api_url="api") is False
+    assert _names(ex) == ["update_isolated_margin"] * resilience_mod.RETRY_ATTEMPTS   # 驗證未送達才重送，共 3 次
+    assert alerts and alerts[0][0] == "補保證金失敗"
+```
+
+- [ ] **Step 2: 跑測試確認失敗**
+
+```bash
+python3 -m pytest tests/test_isolated_margin_topup.py -q 2>&1 | tail -5
+```
+Expected: 4 個新測試中至少 3 個 FAIL（`_isolated_collateral` 不存在；`test_margin_topped_up_ignores_adverse_mark_move` 因舊門檻誤判）；既有 28 個仍 PASS。
+
+- [ ] **Step 3: `src/trader.py` 加 helper，改 `_margin_topped_up` 與 floor**
+
+在 `_margin_topped_up` 之前加：
+
+```python
+def _isolated_collateral(pos: Optional[dict]) -> float:
+    """isolated 部位的本金抵押 = margin_used − unrealized_pnl。
+    交易所的 marginUsed（= rawUsd + positionValue）含未實現損益、隨標記價變動；
+    扣掉 upnl 後只隨搬錢／成交／資金費變動，可當送達驗證的價格不變量。"""
+    if not pos:
+        return 0.0
+    try:
+        return float(pos.get("margin_used", 0) or 0) - float(pos.get("unrealized_pnl", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+```
+
+`_margin_topped_up` 的
+
+```python
+        return float(pos.get("margin_used", 0) or 0) >= floor
+```
+
+改成
+
+```python
+        return _isolated_collateral(pos) >= floor
+```
+
+docstring 的「該部位 margin_used 仍 < floor」改成「該部位抵押（margin_used − unrealized_pnl）仍 < floor」。
+
+`ensure_isolated_margin` 的
+
+```python
+        floor = float(held.get("margin_used", 0) or 0) + need * 0.9
+```
+
+改成
+
+```python
+        floor = _isolated_collateral(held) + need * 0.9   # 價格不變量基準（見 _isolated_collateral）
+```
+
+- [ ] **Step 4: 跑測試確認通過**
+
+```bash
+python3 -m pytest tests/test_isolated_margin_topup.py -q 2>&1 | tail -3 && python3 -m pytest tests/ -q 2>&1 | tail -2
+```
+Expected: 新檔 `32 passed`；全量 `193 passed`。
+
+- [ ] **Step 5: 變異自檢（builder 跑完要還原）**
+
+把 `ensure_isolated_margin` 裡 `_verify=verify` 暫時刪掉 → `test_topup_transient_error_verified_landed_is_not_resent` 必須 FAIL；還原後重跑全綠，`git status --short` 只剩本 task 的兩個檔。
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add src/trader.py tests/test_isolated_margin_topup.py
+git commit -m "fix: review round-1 — verify margin top-up on price-invariant collateral; cover verify-then-skip-resend path
+
+Co-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>"
+```
+
+---
+
 ## 整體驗收（主線程親跑，不採信 builder 回報）
 
 ```bash
 cd /Users/jim/projects/hl-copytrader
-python3 -m pytest tests/ -q 2>&1 | tail -2                       # 期望 189 passed
+python3 -m pytest tests/ -q 2>&1 | tail -2                       # 期望 193 passed
 python3 -m pyflakes src/ main.py 2>&1 | head                     # 期望無輸出（若無 pyflakes：python3 -m py_compile src/*.py）
 grep -n "_set_entry_leverage(" src/orders.py                     # 4 行，3 個呼叫帶位址
 grep -n "held=" src/sync.py src/trader.py src/orders.py          # sync 1 處、trader 加倉 1 處＋open_position 1 處、orders 1 處
 grep -n "margin_used" src/monitor.py                             # 1 處
-git log --oneline main..HEAD                                     # 4 個 commit
+git log --oneline main..HEAD                                     # 6 個 commit（plan + 4 task + round-1 修正）
 ```
 
 接著派 `reviewer`（opus）：輸入 `git diff main...HEAD`、本 plan、測試輸出。重點：
