@@ -1271,7 +1271,7 @@ DRAWDOWN_CONFIRM_READS=3
 - [ ] **Step 3: 驗收**
 
 Run: `grep -c "DRAWDOWN_CONFIRM_READS" .env.example README.md`
-Expected: `.env.example:2`、`README.md:1`
+Expected: `.env.example:1`、`README.md:1`（2026-11-24 主線程更正：原寫 2 是 plan 的計數錯誤，範本註解本來就不含變數名）
 
 - [ ] **Step 4: Commit**
 
