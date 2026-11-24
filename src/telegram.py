@@ -276,12 +276,61 @@ def alert_rate_limited() -> None:
 
 def alert_drawdown(current_value: float, peak: float, drawdown_pct: float) -> None:
     _send(
-        f"【警告】帳戶回撤超過上限，已停止跟單！ 🛑\n"
+        f"【警告】帳戶回撤超過上限，已停止跟單，開始自動清倉！ 🛑\n"
         f"<b>時間：</b>{_now()}\n"
         f"<b>近期高點：</b>${peak:,.2f}\n"
         f"<b>當前帳戶：</b>${current_value:,.2f}\n"
         f"<b>回撤幅度：</b>{drawdown_pct:.1%}\n"
-        f"請手動確認後重新啟動",
+        f"將撤掉全部掛單並市價平掉全部部位；清空後服務會退出，請確認後再手動重新啟動",
+        retries=2,
+    )
+
+
+def alert_drawdown_pending(current_value: float, peak: float, drawdown_pct: float,
+                           streak: int, need: int) -> None:
+    """回撤超標、確認中：已暫停開新倉，尚未清倉。"""
+    _send(
+        f"【警告】帳戶回撤超過上限，確認中（{streak}/{need}）⚠️\n"
+        f"<b>時間：</b>{_now()}\n"
+        f"<b>近期高點：</b>${peak:,.2f}\n"
+        f"<b>當前帳戶：</b>${current_value:,.2f}\n"
+        f"<b>回撤幅度：</b>{drawdown_pct:.1%}\n"
+        f"已暫停開新倉與掛新單，每分鐘重讀一次；連續 {need} 次都超標將自動清倉",
+        dedup_key=f"dd_pending:{streak}",
+        retries=2,
+    )
+
+
+def alert_flatten_incomplete(round_no: int, remaining_positions: dict,
+                             remaining_orders: int, read_failed: list) -> None:
+    """清倉一輪後仍未確認清空：列出殘留，60 秒後重試。"""
+    pos_txt = "、".join(
+        f"{_e(c)} {_e(str(p.get('side')))} {p.get('size')}"
+        for c, p in sorted(remaining_positions.items())
+    ) or "無"
+    failed_txt = "、".join(_e(x) for x in read_failed) or "無"
+    key = "|".join([
+        ",".join(sorted(remaining_positions)),
+        str(remaining_orders),
+        ",".join(read_failed),
+    ])
+    _send(
+        f"【警告】熔斷清倉尚未完成（第 {round_no} 輪）⚠️\n"
+        f"<b>時間：</b>{_now()}\n"
+        f"<b>剩餘部位：</b>{pos_txt}\n"
+        f"<b>剩餘掛單：</b>{remaining_orders}\n"
+        f"<b>讀取失敗：</b>{failed_txt}\n"
+        f"60 秒後自動重試，清空前不會退出",
+        dedup_key=f"flatten_incomplete:{key}",
+        retries=2,
+    )
+
+
+def alert_flatten_done(rounds: int) -> None:
+    _send(
+        f"【系統】熔斷清倉完成：部位與掛單皆已歸零 ✅\n"
+        f"<b>時間：</b>{_now()}\n"
+        f"<b>輪數：</b>{rounds} 輪",
         retries=2,
     )
 
