@@ -349,6 +349,12 @@ class Trader:
                 logger.warning(f"平倉 {coin} 回傳 None，倉位可能已不存在，跳過通知")
                 return None
 
+            err = _extract_order_error(result)
+            if err:
+                logger.error(f"平倉 {coin} {action} 被拒: {err}")
+                tg.alert_error("平倉被拒", f"{coin} {action}: {err}")
+                return None
+
             # 取得實際已實現盈虧
             realized_pnl = unrealized_pnl
             if my_address and api_url:
