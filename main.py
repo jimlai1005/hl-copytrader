@@ -23,7 +23,7 @@ from src.config import (
     TARGET_TRADER, WALLET_PRIVATE_KEY, WALLET_ADDRESS,
     ALLOCATED_CAPITAL, MAX_DRAWDOWN_PCT, LIVE_TRADING,
     CHECK_MINUTE, HL_API_URL, NETWORK, TARGET_EQUITY_INCLUDE_SPOT,
-    OFFHOURS_SYNC_MODE,
+    OFFHOURS_SYNC_MODE, DRAWDOWN_CONFIRM_READS,
 )
 from src.monitor import (
     get_trader_state, get_my_state, get_account_equity, get_request_capacity,
@@ -34,6 +34,8 @@ from src.trader import Trader
 from src.market import is_us_active_hours
 from src import telegram as tg
 from src import weight
+from src.drawdown import DrawdownGuard, apply_drawdown_gate
+from src.flatten import flatten_until_flat
 
 
 def setup_logging():
@@ -134,11 +136,13 @@ def _minute_key(dt: datetime) -> tuple:
 _cap_last_report = {"ts": 0.0}   # 可用 API request 額度：console 每小時報一次的節流
 
 
-def run_sync(trader, is_dry_run, orders_only=False) -> str:
+def run_sync(trader, is_dry_run, orders_only=False, *, guard: DrawdownGuard) -> str:
     """
     執行一次完整同步。
     orders_only=True 時只做掛單鏡像，跳過部位安全網（不以市價接部位）。
-    回傳狀態字串："ok" | "drawdown"。
+    回傳狀態字串："ok" | "pending" | "drawdown"。
+      pending  = 回撤超標確認中，本輪沒有同步
+      drawdown = 連續確認達標，呼叫端必須清倉
     例外往外拋給呼叫端計算連續錯誤。
     """
     logger = logging.getLogger("sync")
@@ -169,17 +173,11 @@ def run_sync(trader, is_dry_run, orders_only=False) -> str:
         print_status(my_state, "我的帳戶")
         print_orders(my_orders, "我的帳戶")
 
-        # 回撤保護：當前與高點同取自 portfolio 的「總帳戶淨值」。
-        peak = max(peak, current_equity)
-        if peak > 0:
-            drawdown = (peak - current_equity) / peak
-            if drawdown > MAX_DRAWDOWN_PCT:
-                logger.error(
-                    f"帳戶回撤 {drawdown:.1%}（高點 ${peak:,.0f} → 現值 ${current_equity:,.0f}）"
-                    f"超過上限，停止跟單！"
-                )
-                tg.alert_drawdown(current_equity, peak, drawdown)
-                return "drawdown"
+        # 回撤保護：當前與高點同取自 portfolio 的「總帳戶淨值」（同一次呼叫、同源）。
+        # 連續 DRAWDOWN_CONFIRM_READS 次有效讀值超標才回 "drawdown"；確認中回 "pending" 不同步。
+        gate = apply_drawdown_gate(guard, current_equity, peak)
+        if gate != "ok":
+            return gate
     else:
         my_state = {"account_value": my_equity, "positions": {}}
         my_orders = []
@@ -227,6 +225,24 @@ def run_sync(trader, is_dry_run, orders_only=False) -> str:
                 _cap_last_report["ts"] = now_ts
 
     return "ok"
+
+
+def _should_run(now: datetime, active: bool, armed: bool) -> bool:
+    """這一分鐘要不要跑同步。armed＝回撤確認中，必須每分鐘重讀淨值。"""
+    if active or armed:
+        return True
+    if OFFHOURS_SYNC_MODE == "5min":
+        return now.minute % 5 == 0
+    return now.minute == CHECK_MINUTE
+
+
+def _handle_status(status: str, trader) -> bool:
+    """處理 run_sync 的回傳。回傳 True 表示主程式應該結束。"""
+    if status == "drawdown":
+        rounds = flatten_until_flat(trader, HL_API_URL, WALLET_ADDRESS)
+        tg.alert_bot_stopped(f"回撤超過上限，已清空部位與掛單（{rounds} 輪）")
+        return True
+    return False
 
 
 def main():
@@ -288,13 +304,16 @@ def main():
 
     tg.alert_bot_started(not is_dry_run, ALLOCATED_CAPITAL, TARGET_TRADER)
 
+    guard = DrawdownGuard(MAX_DRAWDOWN_PCT, DRAWDOWN_CONFIRM_READS)
     consecutive_errors = 0
     MAX_CONSECUTIVE_ERRORS = 5
 
     # --once：立即同步一次後退出
     if args.once:
         try:
-            run_sync(trader, is_dry_run, orders_only)
+            status = run_sync(trader, is_dry_run, orders_only, guard=guard)
+            if status != "ok":
+                logger.warning(f"--once 回撤狀態：{status}（--once 不會自動清倉）")
         except Exception as e:
             logger.error(f"同步錯誤: {e}", exc_info=True)
             sys.exit(1)
@@ -307,9 +326,8 @@ def main():
         # 啟動時先同步一次，避免等待
         logger.info("啟動初始同步...")
         try:
-            status = run_sync(trader, is_dry_run, orders_only)
-            if status == "drawdown":
-                tg.alert_bot_stopped("回撤超過上限")
+            status = run_sync(trader, is_dry_run, orders_only, guard=guard)
+            if _handle_status(status, trader):
                 return
         except Exception as e:
             logger.error(f"初始同步失敗（將於下個排程重試）: {e}", exc_info=True)
@@ -330,20 +348,14 @@ def main():
                 )
                 prev_active = active
 
-            if active:
-                should_run = True
-            elif OFFHOURS_SYNC_MODE == "5min":
-                should_run = (now.minute % 5 == 0)
-            else:  # hourly
-                should_run = (now.minute == CHECK_MINUTE)
+            should_run = _should_run(now, active, guard.armed)
             run_key = _minute_key(now)
 
             if should_run and run_key != last_run_key:
                 last_run_key = run_key
                 try:
-                    status = run_sync(trader, is_dry_run, orders_only)
-                    if status == "drawdown":
-                        tg.alert_bot_stopped("回撤超過上限")
+                    status = run_sync(trader, is_dry_run, orders_only, guard=guard)
+                    if _handle_status(status, trader):
                         break
                     consecutive_errors = 0
                 except KeyboardInterrupt:

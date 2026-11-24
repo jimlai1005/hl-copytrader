@@ -8,7 +8,12 @@
     有效且未超標 → 連續計數歸零
     無效讀值 → 不計數、不歸零（讀不到錢 ≠ 錢虧光）
 """
+import logging
 from dataclasses import dataclass
+
+from . import telegram as tg
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -43,3 +48,37 @@ class DrawdownGuard:
             return DrawdownReading(status, dd, self.streak, p)
         self.streak = 0
         return DrawdownReading("ok", dd, 0, p)
+
+
+def apply_drawdown_gate(guard: DrawdownGuard, current: float, peak: float) -> str:
+    """把一次淨值讀值餵給 guard，負責日誌與告警。回傳 "ok" | "pending" | "drawdown"。
+
+    "pending" 的意思是本輪不得同步（不開新倉、不掛新單）。
+    """
+    r = guard.observe(current, peak)
+    if r.status == "trip":
+        logger.error(
+            f"帳戶回撤 {r.drawdown:.1%}（高點 ${r.peak:,.0f} → 現值 ${current:,.0f}）"
+            f"連續 {r.streak} 次確認超過上限，停止跟單並清倉！"
+        )
+        tg.alert_drawdown(current, r.peak, r.drawdown)
+        return "drawdown"
+    if r.status == "pending":
+        logger.warning(
+            f"帳戶回撤 {r.drawdown:.1%}（高點 ${r.peak:,.0f} → 現值 ${current:,.0f}）超過上限，"
+            f"確認中 {r.streak}/{guard.confirm_reads}：本輪暫停同步"
+        )
+        tg.alert_drawdown_pending(current, r.peak, r.drawdown, r.streak, guard.confirm_reads)
+        return "pending"
+    if r.status == "unknown" and guard.armed:
+        logger.warning(
+            f"回撤確認中（{guard.streak}/{guard.confirm_reads}）但本輪讀不到淨值："
+            f"不計數、不歸零，維持暫停同步"
+        )
+        tg.alert_error(
+            "回撤確認中讀不到淨值",
+            f"已確認 {guard.streak}/{guard.confirm_reads} 次，本輪讀值無效",
+            "維持暫停開新倉與掛新單，下一分鐘重讀",
+        )
+        return "pending"
+    return "ok"
