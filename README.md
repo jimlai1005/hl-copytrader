@@ -15,6 +15,7 @@ Hyperliquid 跟單機器人 —— 以「**掛單鏡像（open-orders mirror）+
 - **請先用 `--dry-run` 乾跑充分測試**，確認下單大小、方向、保證金都符合預期，再開 `LIVE_TRADING=true`。
 - 已知限制與殘餘風險請見 [docs/superpowers/plans/](docs/superpowers/plans/) 與程式內註解（例如：API 瞬間缺資料、xyz 交易時段、首次接手的市價成交、目標瀕臨清算時的有效槓桿暴衝等）。
 - 建議只投入「賠光也不影響生活」的金額，並設定 `MAX_DRAWDOWN_PCT` 與（選用）`MAX_TARGET_LEVERAGE` 保護。
+- **回撤熔斷會自動清倉**：淨值相對近一週高點的回撤連續 3 次（每分鐘一次，`DRAWDOWN_CONFIRM_READS`）超過 `MAX_DRAWDOWN_PCT` 時，機器人撤掉全部掛單、市價平掉全部永續部位，確認帳戶清空後才退出。確認期間暫停開新倉；平不掉的部位每分鐘重試並發 Telegram。現貨資產不會被賣出。清倉後一週內重啟會立刻再次熔斷。`--once` 與乾跑模式不會清倉。
 
 ---
 
