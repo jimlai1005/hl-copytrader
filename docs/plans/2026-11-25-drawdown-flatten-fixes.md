@@ -1,5 +1,7 @@
 # 熔斷自動清倉 — 審查修正（Warning 1/2/3 ＋ 排程測試）Implementation Plan
 
+> **2026-11-25 更正：本份的「預註冊判準」公式與 Task 8 的 F0–F4 錨例已被 `docs/plans/2026-11-25-drawdown-flatten-fixes-r2.md` 取代（提領會誤觸發）。**
+
 > **For agentic workers:** 本 plan 由主線程逐 task 派工（`@sdd` → impl-worker、`@inline` → builder），你只做被指派的那一個 task。Steps use checkbox (`- [ ]`) syntax for tracking. 你不知道規劃階段的對話——需要的背景全部在本檔。前置 plan：`docs/plans/2026-11-24-drawdown-auto-flatten.md`（已實作於同一分支，請先讀它的「背景」與「預註冊判準」）。
 
 **Goal:** 修掉 reviewer 對 `feat/drawdown-auto-flatten` 的三條 Warning，並補上主迴圈「確認中每分鐘重讀」排程的測試。
@@ -60,7 +62,7 @@ $$E = A_n, \qquad L = \max_i \pi_i - \pi_n \ (\ge 0), \qquad P = E + L, \qquad d
 - 以上三個函式的其他呼叫端（`main.py`、`orders.py`、`trader.py`、`sync.py`）都用預設行為，**必須維持不變**（新參數預設值＝現行行為）。
 - `src/monitor.py:236` `get_mid_price(api_url, coin)` 對含 `:` 的幣名用 `allMids` 的 `dex` 參數，對任意 dex 都可用。
 - `src/flatten.py:30` `_read_book(api_url, address) -> (orders, positions, read_failed)`；`flatten_account`（:51）逐筆撤單、逐筆呼叫 `trader.close_position(coin, side=="long", size, upnl, address, api_url)`、等待、再 `_read_book` 驗證；`flat = not v_failed and not v_orders and not v_positions`。
-- `src/trader.py` 的 `close_position`：含 `:` 的幣名走 `_close_xyz`（reduce-only IoC 限價單，經 `exchange.order`）。SDK `Exchange` 在 `main.build_exchange()` 只載入 `perp_dexs=["", "xyz"]`，**其他 dex 的幣名 SDK 不認識，下單會拋例外**——清倉對這類部位會被 `flatten_account` 的 try/except 接住並告警，部位殘留 → `flat=False` → 重試。這是預期行為（見 Task 9）。
+- `src/trader.py` 的 `close_position`：含 `:` 的幣名走 `_close_xyz`（reduce-only IoC 限價單，經 `exchange.order`）。SDK `Exchange` 在 `main.build_exchange()` 只載入 `perp_dexs=["", "xyz"]`，**其他 dex 的幣名 SDK 不認識，下單會拋例外**——清倉對這類部位會被 `flatten_account` 的 try/except 接住並告警，部位殘留 → `flat=False` → 重試。（更正：`close_position` 內部的 `except Exception` 會自己接住 KeyError、發 `alert_error` 並回 None，`flatten_account` 的 except 不會觸發；`cancel_one` 同樣吞掉並只記 log。）這是預期行為（見 Task 9）。
 - `src/drawdown.py`：`DrawdownGuard.observe(current, peak) -> DrawdownReading`；`apply_drawdown_gate(guard, current, peak) -> "ok"|"pending"|"drawdown"`。
 - `main.py`（HEAD）：`run_sync(trader, is_dry_run, orders_only=False, *, guard)`；`_should_run(now, active, armed)`、`_handle_status(status, trader)`；`main()` 的 `while True` 迴圈內聯了排程、`run_sync` 呼叫與連續錯誤計數（`MAX_CONSECUTIVE_ERRORS = 5` 是 `main()` 內的區域變數）。
 - `tests/test_drawdown.py` 現有 3 個測試用「沒有 `pnlHistory`」的假 portfolio 資料，會因 Task 8 而失敗，必須改寫。`tests/test_main_drawdown_flow.py` 的 `_wire_run_sync(monkeypatch, equity_seq)` 以 `main_mod.get_account_equity` 的 fake 供應讀值。
