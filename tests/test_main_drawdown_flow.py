@@ -103,6 +103,35 @@ def test_run_sync_failed_read_while_armed_holds(monkeypatch):
     assert calls["sync"] == 0
 
 
+def test_gate_runs_before_any_other_read(monkeypatch):
+    """確認中，後面的目標讀取就算會拋例外，guard 也照常收到讀值（Warning 3）。"""
+    calls = _wire_run_sync(monkeypatch, [BREACH] * 3)
+
+    def boom(*a, **k):
+        raise RuntimeError("target read down")
+
+    monkeypatch.setattr(main_mod, "get_trader_state", boom)
+    monkeypatch.setattr(main_mod, "get_trader_open_orders", boom)
+    monkeypatch.setattr(main_mod, "get_my_state", boom)
+    g = DrawdownGuard(0.20, 3)
+    got = [main_mod.run_sync(object(), False, guard=g) for _ in range(3)]
+    assert got == ["pending", "pending", "drawdown"]
+    assert calls["sync"] == 0
+
+
+def test_idle_path_reads_equity_before_target(monkeypatch):
+    order = []
+    _wire_run_sync(monkeypatch, [OK])
+    real_equity = main_mod.get_account_equity
+    monkeypatch.setattr(main_mod, "get_account_equity",
+                        lambda *a, **k: order.append("equity") or real_equity(*a, **k))
+    real_target = main_mod.get_trader_state
+    monkeypatch.setattr(main_mod, "get_trader_state",
+                        lambda *a, **k: order.append("target") or real_target(*a, **k))
+    main_mod.run_sync(object(), False, guard=DrawdownGuard(0.20, 3))
+    assert order[:2] == ["equity", "target"]
+
+
 # ── 排程 ────────────────────────────────────────────────────────────
 def test_should_run_every_minute_while_armed(monkeypatch):
     monkeypatch.setattr(main_mod, "OFFHOURS_SYNC_MODE", "5min")

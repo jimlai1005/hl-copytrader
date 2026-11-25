@@ -147,6 +147,19 @@ def run_sync(trader, is_dry_run, orders_only=False, *, guard: DrawdownGuard) -> 
     """
     logger = logging.getLogger("sync")
 
+    # 0. 回撤閘門：放在所有其他讀取之前（僅 live）。
+    #    確認中（pending）本函式在這裡就 return；若閘門排在目標／我方讀取之後，
+    #    那些讀取連續拋例外會讓 guard 漏收讀值、並讓連續錯誤計數走到 sys.exit(1)，
+    #    重啟後確認計數歸零而部位留在場上沒人管。
+    live = (not is_dry_run) and bool(WALLET_ADDRESS)
+    current_equity = 0.0
+    if live:
+        # E、P 取自 portfolio 同一列同一次呼叫，且 P 已剔除出入金（見 get_account_equity）。
+        current_equity, peak = get_account_equity(HL_API_URL, WALLET_ADDRESS)
+        gate = apply_drawdown_gate(guard, current_equity, peak)
+        if gate != "ok":
+            return gate
+
     # 1. 目標交易員的部位與掛單（分母只看目標 perp 槓桿，視 TARGET_EQUITY_INCLUDE_SPOT 決定）
     target_state = get_trader_state(
         HL_API_URL, TARGET_TRADER, include_spot=TARGET_EQUITY_INCLUDE_SPOT
@@ -156,28 +169,20 @@ def run_sync(trader, is_dry_run, orders_only=False, *, guard: DrawdownGuard) -> 
     print_status(target_state, f"目標交易員 {TARGET_TRADER[:10]}...")
     print_orders(target_orders, "目標交易員")
 
-    # 2. 我的帳戶（權益給本金基準與回撤；dry-run 也抓真實權益、但部位用空以預覽全新）
+    # 2. 我的帳戶（權益給本金基準；dry-run 也抓真實權益、但部位用空以預覽全新）
     my_state_real = get_my_state(HL_API_URL, WALLET_ADDRESS) if WALLET_ADDRESS else None
     my_equity = my_state_real["account_value"] if my_state_real else max(ALLOCATED_CAPITAL, 0.0)
 
-    if not is_dry_run and WALLET_ADDRESS:
+    if live:
         my_state = my_state_real
         # 帳戶權益改用 portfolio 的「總帳戶淨值」(unified 帳戶權威值，含 spot 抵押)，
         # 取代 get_my_state 的 perp 子帳 accountValue（會少算 spot → 顯示與本金基準偏低）。
-        # 同一個 current_equity 也供下方回撤使用，避免重複呼叫。
-        current_equity, peak = get_account_equity(HL_API_URL, WALLET_ADDRESS)
         if current_equity > 0:
             my_state["account_value"] = current_equity
             my_equity = current_equity
         my_orders = get_my_open_orders(HL_API_URL, WALLET_ADDRESS)
         print_status(my_state, "我的帳戶")
         print_orders(my_orders, "我的帳戶")
-
-        # 回撤保護：當前與高點同取自 portfolio 的「總帳戶淨值」（同一次呼叫、同源）。
-        # 連續 DRAWDOWN_CONFIRM_READS 次有效讀值超標才回 "drawdown"；確認中回 "pending" 不同步。
-        gate = apply_drawdown_gate(guard, current_equity, peak)
-        if gate != "ok":
-            return gate
     else:
         my_state = {"account_value": my_equity, "positions": {}}
         my_orders = []
@@ -245,6 +250,54 @@ def _handle_status(status: str, trader) -> bool:
     return False
 
 
+MAX_CONSECUTIVE_ERRORS = 5
+
+
+def _loop_step(now: datetime, trader, is_dry_run: bool, orders_only: bool,
+               guard: DrawdownGuard, state: dict) -> bool:
+    """主迴圈單步（可單測）。回傳 True＝主程式應結束（熔斷清倉完成）。
+
+    state: {"last_run_key": tuple|None, "prev_active": bool|None, "consecutive_errors": int}
+    連續錯誤達 MAX_CONSECUTIVE_ERRORS 會發告警並 sys.exit(1)；KeyboardInterrupt 往外拋。
+    回撤確認中（guard.armed）不論時段都每分鐘執行（見 _should_run）。
+    """
+    log = logging.getLogger("main")
+    offhours_desc = "每 5 分鐘" if OFFHOURS_SYNC_MODE == "5min" else f"每小時 :{CHECK_MINUTE:02d}"
+    active = is_us_active_hours(now.astimezone())
+    if active != state["prev_active"]:
+        log.info(
+            "美股活躍時段(盤前起) → 切換為每分鐘同步" if active
+            else f"美股非活躍時段 → 切換為 {offhours_desc} 同步"
+        )
+        state["prev_active"] = active
+
+    run_key = _minute_key(now)
+    if not (_should_run(now, active, guard.armed) and run_key != state["last_run_key"]):
+        return False
+    state["last_run_key"] = run_key
+    try:
+        status = run_sync(trader, is_dry_run, orders_only, guard=guard)
+        if _handle_status(status, trader):
+            return True
+        state["consecutive_errors"] = 0
+    except KeyboardInterrupt:
+        raise
+    except Exception as e:
+        state["consecutive_errors"] += 1
+        log.error(
+            f"同步錯誤 ({state['consecutive_errors']}/{MAX_CONSECUTIVE_ERRORS}): {e}",
+            exc_info=True,
+        )
+        if state["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:
+            tg.alert_error(
+                "連續錯誤，已暫停",
+                str(e),
+                f"連續失敗 {MAX_CONSECUTIVE_ERRORS} 次，請檢查網路或 API 狀態",
+            )
+            sys.exit(1)
+    return False
+
+
 def main():
     setup_logging()
     logger = logging.getLogger("main")
@@ -305,8 +358,6 @@ def main():
     tg.alert_bot_started(not is_dry_run, ALLOCATED_CAPITAL, TARGET_TRADER)
 
     guard = DrawdownGuard(MAX_DRAWDOWN_PCT, DRAWDOWN_CONFIRM_READS)
-    consecutive_errors = 0
-    MAX_CONSECUTIVE_ERRORS = 5
 
     # --once：立即同步一次後退出
     if args.once:
@@ -333,47 +384,16 @@ def main():
             logger.error(f"初始同步失敗（將於下個排程重試）: {e}", exc_info=True)
 
         # 已在這分鐘跑過初始同步，避免迴圈立刻重跑同一分鐘
-        last_run_key = _minute_key(datetime.now())
-        prev_active = None
+        state = {
+            "last_run_key": _minute_key(datetime.now()),
+            "prev_active": None,
+            "consecutive_errors": 0,
+        }
 
-        # 每分鐘醒來判斷：活躍時段(盤前起)→每分鐘；其餘→依 OFFHOURS_SYNC_MODE
+        # 每分鐘醒來判斷：活躍時段(盤前起)或回撤確認中→每分鐘；其餘→依 OFFHOURS_SYNC_MODE
         while True:
-            now = datetime.now()
-            active = is_us_active_hours(now.astimezone())
-
-            if active != prev_active:
-                logger.info(
-                    "美股活躍時段(盤前起) → 切換為每分鐘同步" if active
-                    else f"美股非活躍時段 → 切換為 {offhours_desc} 同步"
-                )
-                prev_active = active
-
-            should_run = _should_run(now, active, guard.armed)
-            run_key = _minute_key(now)
-
-            if should_run and run_key != last_run_key:
-                last_run_key = run_key
-                try:
-                    status = run_sync(trader, is_dry_run, orders_only, guard=guard)
-                    if _handle_status(status, trader):
-                        break
-                    consecutive_errors = 0
-                except KeyboardInterrupt:
-                    raise
-                except Exception as e:
-                    consecutive_errors += 1
-                    logger.error(
-                        f"同步錯誤 ({consecutive_errors}/{MAX_CONSECUTIVE_ERRORS}): {e}",
-                        exc_info=True,
-                    )
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                        tg.alert_error(
-                            "連續錯誤，已暫停",
-                            str(e),
-                            f"連續失敗 {MAX_CONSECUTIVE_ERRORS} 次，請檢查網路或 API 狀態",
-                        )
-                        sys.exit(1)
-
+            if _loop_step(datetime.now(), trader, is_dry_run, orders_only, guard, state):
+                break
             time.sleep(seconds_until_next_minute())
 
     except KeyboardInterrupt:
