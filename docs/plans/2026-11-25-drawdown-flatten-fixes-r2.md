@@ -640,6 +640,144 @@ git commit -m "docs: breaker is invariant to withdrawals and latches once trippe
 
 ---
 
+### Task 19: 第二輪 reviewer 後續修正（鎖存不因連續錯誤退出、測試與文件）`@inline`
+
+來源：第二輪 reviewer（無 Critical）的 Warning 1、Warning 2、Suggestion 1、Suggestion 2，與主線程複驗結論。Warning 3（高點後提領超過約 80% 本金，熔斷實質失效）是設計取捨，只更新文件與資料極限，不改程式。
+
+**Files:**
+- Modify: `main.py`（`_loop_step` 的連續錯誤分支）
+- Modify: `src/drawdown.py`（三則 log 文字）
+- Modify: `tests/test_loop_step.py`、`tests/test_drawdown.py`
+- Modify: `README.md`、`.env.example`、`docs/plans/2026-11-25-drawdown-flatten-fixes-r2.md`（資料極限一段）
+
+- [ ] **Step 1: 寫失敗測試**
+
+`tests/test_loop_step.py` 新增（沿用該檔的 `env` fixture、`_step`、`_state` helper；`env` fixture 內 `tg.alert_error` 已被換成記錄到 `calls["alerts"]` 的函式；`calls["alerts"]` 在第一次 alert 時才建立，取用時用 `calls.get("alerts", [])`）：
+
+```python
+def test_s10_tripped_guard_never_exits_on_consecutive_errors(env):
+    """鎖存狀態下清倉持續失敗：程式不可退出（退出重啟會解除鎖存），改為持續告警。"""
+    calls, box = env
+    box["raise"] = RuntimeError("flatten blew up")
+    g = DrawdownGuard(0.20, 3)
+    g.tripped = True
+    state = _state()
+    minutes = [datetime(2026, 11, 24, 3, m) for m in (10, 15, 20, 25, 30, 35, 40)]
+    for now in minutes:
+        stop, state = _step(now, guard=g, state=state)       # 不得拋 SystemExit
+        assert stop is False
+    assert state["consecutive_errors"] == 7
+    titles = [a[0] for a in calls.get("alerts", [])]
+    assert titles and all(t == "熔斷清倉持續失敗" for t in titles)
+    assert len(titles) == 3          # 第 5、6、7 次
+
+
+def test_s11_untripped_guard_still_exits_after_five_errors(env):
+    calls, box = env
+    box["raise"] = RuntimeError("boom")
+    g = DrawdownGuard(0.20, 3)
+    state = _state()
+    minutes = [datetime(2026, 11, 24, 3, m) for m in (10, 15, 20, 25, 30)]
+    for now in minutes[:4]:
+        _step(now, guard=g, state=state)
+    with pytest.raises(SystemExit):
+        _step(minutes[4], guard=g, state=state)
+    assert [a[0] for a in calls["alerts"]] == ["連續錯誤，已暫停"]
+```
+
+`tests/test_drawdown.py` 新增（沿用檔內 `_eq`）：
+
+```python
+def test_tied_peak_with_withdrawal_between_uses_latest(monkeypatch):
+    # idx0 與 idx1 並列損益高點，之間提領 500：B 必須取最後一個（500），不是第一個（1000）
+    e, c, p = _eq([1000, 500, 450], [0, 0, -50], monkeypatch)
+    assert (e, c, p) == (450.0, 450.0, 500.0)
+    assert abs((p - c) / p - 0.10) < 1e-12
+```
+
+- [ ] **Step 2: 跑測試確認失敗**
+
+Run: `python3 -m pytest tests/test_loop_step.py tests/test_drawdown.py -q`
+Expected: `test_s10…` FAIL（目前第 5 次錯誤會 `SystemExit`）；`test_s11…` PASS（既有行為）；`test_tied_peak…` PASS（實作本來就對，這個測試用來堵 R3 變異，見 Step 6）。
+
+- [ ] **Step 3: 改 `main.py` 的 `_loop_step`**
+
+把
+
+```python
+        if state["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:
+            tg.alert_error(
+                "連續錯誤，已暫停",
+                str(e),
+                f"連續失敗 {MAX_CONSECUTIVE_ERRORS} 次，請檢查網路或 API 狀態",
+            )
+            sys.exit(1)
+```
+
+換成
+
+```python
+        if state["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:
+            if guard.tripped:
+                # 熔斷已觸發、清倉卻持續失敗：不可退出——退出會被 systemd 重啟，
+                # 新程序的 guard 沒有鎖存，淨值反彈後會恢復正常跟單。持續重試並告警。
+                tg.alert_error(
+                    "熔斷清倉持續失敗",
+                    str(e),
+                    "程式不會退出（退出重啟會解除鎖存）；請到交易所手動平倉並檢查 log",
+                )
+            else:
+                tg.alert_error(
+                    "連續錯誤，已暫停",
+                    str(e),
+                    f"連續失敗 {MAX_CONSECUTIVE_ERRORS} 次，請檢查網路或 API 狀態",
+                )
+                sys.exit(1)
+```
+
+- [ ] **Step 4: 改 `src/drawdown.py` 的 log 文字**
+
+`apply_drawdown_gate` 內三則 `logger` 訊息，把其中的 `高點 ${...}` 改成 `高點（剔除出入金）${...}`、`現值 ${...}` 改成 `現值（剔除出入金）${...}`（只改文字，不改邏輯與變數）。先 `grep -rn "現值\|高點" tests/` 確認沒有測試以 caplog 斷言這些文字；若有，回報而不要自行放寬。
+
+- [ ] **Step 5: 文件**
+
+(a) `README.md`：以 `- **回撤熔斷會自動清倉**` 開頭的那一行整行換成：
+
+```markdown
+- **回撤熔斷會自動清倉**：機器人以「自本週損益高點以來的交易損失 ÷ max(高點當時淨值, 剔除出入金後的淨值)」計算回撤。高點之後的**提領**不會改變這個比例（提領再多也不會觸發）；高點之後的**入金**會讓分母變大、回撤被稀釋（確認期間入金可能使確認歸零）。限制：高點之後若提領超過約 (1 − `MAX_DRAWDOWN_PCT`) 的高點淨值，熔斷在該高點滑出一週窗口前實質上不會再觸發（可損失的金額上限就是剩餘本金）。連續 3 次（每分鐘一次，`DRAWDOWN_CONFIRM_READS`）超過 `MAX_DRAWDOWN_PCT` 時，機器人撤掉全部掛單、市價平掉帳戶內**全部**永續部位（含不是跟單來的手動倉位），確認帳戶清空後才退出。清空的判定涵蓋 Hyperliquid 全部 perp dex。確認期間暫停同步（不開新倉、不掛新單），但**已掛在簿上的單不會被撤，仍可能成交**。觸發後鎖存，清倉途中就算淨值反彈也不會恢復跟單，清倉持續失敗時程式不會退出而是持續告警；但若程序在清倉途中被外力重啟（部署、主機重開、OOM），新程序需重新確認 3 次。平不掉的部位每分鐘重試並發 Telegram——若是機器人不支援的 dex 或休市，請到交易所手動平倉，平完後機器人會自動確認並退出。現貨資產不會被賣出。清倉後一週內重啟會立刻再次熔斷。`--once` 與乾跑模式不會清倉。若連續 10 次讀不到有效淨值，會發一則「熔斷讀不到淨值」告警（熔斷此時形同失效）。
+```
+
+(b) `.env.example`：以 `# 最大虧損比例 (0.0 ~ 1.0)：` 開頭的那一行註解換成：
+
+```
+# 最大虧損比例 (0.0 ~ 1.0)：自「近一週損益高點」以來的交易損失占高點當時淨值的比例超過此值即熔斷（提領不影響；入金會稀釋分母，詳見 README）。
+```
+
+(c) 本 plan（`docs/plans/2026-11-25-drawdown-flatten-fixes-r2.md`）檔尾「資料極限與已知風險」段落，新增兩個項目：
+
+```markdown
+- 高點之後提領超過約 (1 − `MAX_DRAWDOWN_PCT`) 的高點淨值時，熔斷在該高點滑出一週窗口前實質上不會再觸發（損失上限＝剩餘本金）；這是「只算相對高點淨值的美元損失、不隨提領收緊」的取捨（第二輪 reviewer W3，呈報使用者知情）。
+- `pnlHistory` 不含資金流只在「無資金流時 `AV − pnl` 恆為常數」與目標錢包的跳階特徵上驗證過；spot↔perp 內轉、vault、staking、HIP-3 到期結算是否被算進 pnl 沒有驗證。確認期間（每分鐘一則「確認中」Telegram）使用者可以在 2–3 分鐘內手動停服務。
+```
+
+- [ ] **Step 6: 跑測試與驗收**
+
+Run: `python3 -m pytest tests/ -q`
+Expected: `289 passed`（基線 286；新增 3 個：s10、s11、tied-peak）。
+
+Run: `grep -c "提領再多也不會觸發" README.md` → `1`；`grep -c "仍可能成交" README.md` → `1`；`grep -c "占高點當時淨值" .env.example` → `1`；`grep -c "熔斷清倉持續失敗" main.py tests/test_loop_step.py` → `main.py:1`、`tests/test_loop_step.py:2`（測試內字串出現在 s10 的斷言兩處：`titles` 比較一處、註解或字串一處，以實測為準，只要 ≥ 1 即可）。
+
+Run（變異自測，驗完必須 `git checkout -- <檔案>` 還原並重跑全量回到全綠）：把 `src/monitor.py` 的 `k = max(i for i, v in enumerate(pnls) if v == peak_pnl)` 暫時改成 `k = pnls.index(peak_pnl)`，`tests/test_drawdown.py` 必須有**至少兩個**測試 FAIL（`test_g2…` 與 `test_tied_peak_with_withdrawal_between_uses_latest`）。
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add main.py src/drawdown.py tests/test_loop_step.py tests/test_drawdown.py README.md .env.example docs/plans/2026-11-25-drawdown-flatten-fixes-r2.md
+git commit -m "fix(main): a tripped breaker never exits on consecutive errors (restart would drop the latch); tests and docs"
+```
+
+---
+
 ### Task 18: 審核與驗收（主線程＋reviewer）
 
 - [ ] **Step 1: 主線程親跑**全量測試、Task 14–17 各自的 grep、並用真實 API 再算一次我方與目標錢包的 `get_account_equity`（預期我方 dd≈12.3%，且與舊算法一致；目標錢包不再讀出 65%）。
