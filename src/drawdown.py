@@ -15,6 +15,8 @@ from . import telegram as tg
 
 logger = logging.getLogger(__name__)
 
+BLIND_ALERT_READS = 10   # 不在確認中時，連續這麼多次無效讀值就告警一次（熔斷等於失效）
+
 
 @dataclass(frozen=True)
 class DrawdownReading:
@@ -31,6 +33,7 @@ class DrawdownGuard:
         self.limit = float(limit)
         self.confirm_reads = max(1, int(confirm_reads))
         self.streak = 0
+        self.unknown_streak = 0
 
     @property
     def armed(self) -> bool:
@@ -39,7 +42,9 @@ class DrawdownGuard:
 
     def observe(self, current: float, peak: float) -> DrawdownReading:
         if current <= 0 or peak <= 0:
+            self.unknown_streak += 1
             return DrawdownReading("unknown", 0.0, self.streak, 0.0)
+        self.unknown_streak = 0
         p = max(peak, current)
         dd = (p - current) / p
         if dd > self.limit:
@@ -81,4 +86,11 @@ def apply_drawdown_gate(guard: DrawdownGuard, current: float, peak: float) -> st
             "維持暫停開新倉與掛新單，下一分鐘重讀",
         )
         return "pending"
+    if r.status == "unknown" and guard.unknown_streak == BLIND_ALERT_READS:
+        logger.error(f"回撤熔斷已連續 {guard.unknown_streak} 次讀不到有效淨值，熔斷目前失效")
+        tg.alert_error(
+            "回撤熔斷讀不到淨值",
+            f"連續 {guard.unknown_streak} 次讀值無效（淨值或 pnlHistory 缺失）",
+            "熔斷目前形同失效，請檢查 portfolio API 回應格式",
+        )
     return "ok"
