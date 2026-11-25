@@ -146,3 +146,10 @@ def test_account_equity_network_fail_is_safe(monkeypatch):
     monkeypatch.setattr(monitor, "_post", boom)
     # 取不到 → 無效讀值，DrawdownGuard 不計數，不會誤觸停單
     assert monitor.get_account_equity("api", "0xabc") == monitor.AccountEquity(0.0, 0.0, 0.0)
+
+
+def test_tied_peak_with_withdrawal_between_uses_latest(monkeypatch):
+    # idx0 與 idx1 並列損益高點，之間提領 500：B 必須取最後一個（500），不是第一個（1000）
+    e, c, p = _eq([1000, 500, 450], [0, 0, -50], monkeypatch)
+    assert (e, c, p) == (450.0, 450.0, 500.0)
+    assert abs((p - c) / p - 0.10) < 1e-12

@@ -120,3 +120,33 @@ def test_s9_keyboard_interrupt_propagates(env):
     box["raise"] = KeyboardInterrupt()
     with pytest.raises(KeyboardInterrupt):
         _step(OFF_MIN_10)
+
+
+def test_s10_tripped_guard_never_exits_on_consecutive_errors(env):
+    """鎖存狀態下清倉持續失敗：程式不可退出（退出重啟會解除鎖存），改為持續告警。"""
+    calls, box = env
+    box["raise"] = RuntimeError("flatten blew up")
+    g = DrawdownGuard(0.20, 3)
+    g.tripped = True
+    state = _state()
+    minutes = [datetime(2026, 11, 24, 3, m) for m in (10, 15, 20, 25, 30, 35, 40)]
+    for now in minutes:
+        stop, state = _step(now, guard=g, state=state)       # 不得拋 SystemExit
+        assert stop is False
+    assert state["consecutive_errors"] == 7
+    titles = [a[0] for a in calls.get("alerts", [])]
+    assert titles and all(t == "熔斷清倉持續失敗" for t in titles)
+    assert len(titles) == 3          # 第 5、6、7 次
+
+
+def test_s11_untripped_guard_still_exits_after_five_errors(env):
+    calls, box = env
+    box["raise"] = RuntimeError("boom")
+    g = DrawdownGuard(0.20, 3)
+    state = _state()
+    minutes = [datetime(2026, 11, 24, 3, m) for m in (10, 15, 20, 25, 30)]
+    for now in minutes[:4]:
+        _step(now, guard=g, state=state)
+    with pytest.raises(SystemExit):
+        _step(minutes[4], guard=g, state=state)
+    assert [a[0] for a in calls["alerts"]] == ["連續錯誤，已暫停"]

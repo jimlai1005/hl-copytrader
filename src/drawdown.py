@@ -72,14 +72,14 @@ def apply_drawdown_gate(guard: DrawdownGuard, current: float, peak: float) -> st
         return "drawdown"
     if r.status == "trip":
         logger.error(
-            f"帳戶回撤 {r.drawdown:.1%}（高點 ${r.peak:,.0f} → 現值 ${current:,.0f}）"
+            f"帳戶回撤 {r.drawdown:.1%}（高點（剔除出入金）${r.peak:,.0f} → 現值（剔除出入金）${current:,.0f}）"
             f"連續 {r.streak} 次確認超過上限，停止跟單並清倉！"
         )
         tg.alert_drawdown(current, r.peak, r.drawdown)
         return "drawdown"
     if r.status == "pending":
         logger.warning(
-            f"帳戶回撤 {r.drawdown:.1%}（高點 ${r.peak:,.0f} → 現值 ${current:,.0f}）超過上限，"
+            f"帳戶回撤 {r.drawdown:.1%}（高點（剔除出入金）${r.peak:,.0f} → 現值（剔除出入金）${current:,.0f}）超過上限，"
             f"確認中 {r.streak}/{guard.confirm_reads}：本輪暫停同步"
         )
         tg.alert_drawdown_pending(current, r.peak, r.drawdown, r.streak, guard.confirm_reads)

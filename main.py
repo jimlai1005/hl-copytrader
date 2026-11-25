@@ -291,12 +291,21 @@ def _loop_step(now: datetime, trader, is_dry_run: bool, orders_only: bool,
             exc_info=True,
         )
         if state["consecutive_errors"] >= MAX_CONSECUTIVE_ERRORS:
-            tg.alert_error(
-                "連續錯誤，已暫停",
-                str(e),
-                f"連續失敗 {MAX_CONSECUTIVE_ERRORS} 次，請檢查網路或 API 狀態",
-            )
-            sys.exit(1)
+            if guard.tripped:
+                # 熔斷已觸發、清倉卻持續失敗：不可退出——退出會被 systemd 重啟，
+                # 新程序的 guard 沒有鎖存，淨值反彈後會恢復正常跟單。持續重試並告警。
+                tg.alert_error(
+                    "熔斷清倉持續失敗",
+                    str(e),
+                    "程式不會退出（退出重啟會解除鎖存）；請到交易所手動平倉並檢查 log",
+                )
+            else:
+                tg.alert_error(
+                    "連續錯誤，已暫停",
+                    str(e),
+                    f"連續失敗 {MAX_CONSECUTIVE_ERRORS} 次，請檢查網路或 API 狀態",
+                )
+                sys.exit(1)
     return False
 
 
