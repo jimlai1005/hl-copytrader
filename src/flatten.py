@@ -35,7 +35,7 @@ def _read_book(api_url: str, address: str) -> tuple:
     """
     read_failed = []
     try:
-        dexs = list(list_perp_dexs(api_url))
+        dexs = sorted(set(list_perp_dexs(api_url)) | set(EXTRA_DEXS) | {"xyz"})
     except Exception as e:
         logger.error(f"[清倉] 讀取 perp dex 清單失敗: {e}")
         read_failed.append("dex清單")

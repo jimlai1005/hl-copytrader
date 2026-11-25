@@ -1,4 +1,6 @@
 """list_perp_dexs 與 get_trader_state / get_trader_open_orders 的 dexs 參數。"""
+import pytest
+
 from src import monitor
 
 
@@ -11,6 +13,20 @@ def test_list_perp_dexs_skips_default_and_returns_names(monkeypatch):
         None, {"name": "xyz"}, {"name": "flx"}, {"name": ""}, "junk",
     ])
     assert monitor.list_perp_dexs("api") == ["xyz", "flx"]
+
+
+@pytest.mark.parametrize("payload", [
+    {"error": "x"},                 # 非 list
+    "oops",                         # 非 list
+    [],                             # 空清單
+    [None],                         # 只有預設 dex
+    [None, "xyz", "flx"],           # 字串項目，不是 dict
+    [None, {"fullName": "XYZ"}],    # dict 但沒有 name
+])
+def test_list_perp_dexs_rejects_malformed_responses(monkeypatch, payload):
+    monkeypatch.setattr(monitor, "_post", lambda api, p: payload)
+    with pytest.raises(ValueError):
+        monitor.list_perp_dexs("api")
 
 
 def test_get_trader_state_queries_only_given_dexs(monkeypatch):

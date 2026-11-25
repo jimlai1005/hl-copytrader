@@ -74,9 +74,15 @@ def _spot_usdc(api_url: str, address: str) -> float:
 
 def list_perp_dexs(api_url: str) -> list:
     """目前所有「非預設」perp dex 的名稱（perpDexs 回傳 list，第一項 None＝預設 dex，略過）。
-    查詢失敗由呼叫端處理（拋例外）。"""
+    回應不是 list、或找不到任何命名 dex → 拋 ValueError（清倉讀回必須視為讀取失敗，
+    不可靜默當成『沒有其他 dex』）。網路／HTTP 錯誤由 _post 拋出。"""
     data = _post(api_url, {"type": "perpDexs"})
-    return [d["name"] for d in data if isinstance(d, dict) and d.get("name")]
+    if not isinstance(data, list):
+        raise ValueError(f"perpDexs 回應格式異常: {type(data).__name__}")
+    names = [d["name"] for d in data if isinstance(d, dict) and d.get("name")]
+    if not names:
+        raise ValueError("perpDexs 回應中找不到任何命名 dex")
+    return names
 
 
 def get_trader_state(api_url: str, address: str, include_spot: bool = False,

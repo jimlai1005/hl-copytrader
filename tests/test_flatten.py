@@ -209,14 +209,25 @@ def test_reads_every_listed_dex(wired, tg_rec):
     assert all(sorted(d) == ["flx", "io", "xyz"] for d in book.seen_dexs)
 
 
-def test_dex_list_failure_is_not_flat_and_falls_back(wired, tg_rec):
+def test_dex_list_failure_is_not_flat_and_falls_back(wired, tg_rec, monkeypatch):
+    monkeypatch.setattr(flatten, "EXTRA_DEXS", [])             # 隔離 EXTRA_DEXS，測到 | {"xyz"}
     book = Book()
     book.dex_list_raises = True
     wired(book)
     res = flatten.flatten_account(FakeTrader(book), "api", "0xme", sleep_fn=_no_sleep)
     assert res.flat is False
     assert "dex清單" in res.read_failed
-    assert all("xyz" in d for d in book.seen_dexs)             # 退回至少含 xyz
+    assert all(sorted(d) == ["xyz"] for d in book.seen_dexs)   # 退回至少含 xyz
+
+
+def test_read_scope_is_never_narrower_than_extra_dexs_and_xyz(wired, tg_rec, monkeypatch):
+    """perpDexs 回了有效但不含 xyz 的清單時，讀回仍涵蓋 xyz 與 EXTRA_DEXS。"""
+    monkeypatch.setattr(flatten, "EXTRA_DEXS", ["abcd"])
+    book = Book()
+    book.dex_list = ["flx"]
+    wired(book)
+    flatten.flatten_account(FakeTrader(book), "api", "0xme", sleep_fn=_no_sleep)
+    assert all(sorted(d) == ["abcd", "flx", "xyz"] for d in book.seen_dexs)
 
 
 def test_position_in_non_default_dex_is_closed(wired, tg_rec):
