@@ -14,11 +14,21 @@ class Book:
         self.order_failed_dexs = set()  # 掛單查詢失敗的 dex
         self.state_failed_dexs = set()  # 部位查詢失敗的 dex（不拋例外的那種）
         self.state_raises = False       # 預設 dex 部位查詢拋例外
+        self.dex_list = ["xyz", "flx"]  # perpDexs 回傳的命名 dex
+        self.dex_list_raises = False    # perpDexs 查詢拋例外
+        self.seen_dexs = []             # 每次讀取收到的 dexs 參數
 
-    def get_orders(self, api_url, address):
+    def list_dexs(self, api_url):
+        if self.dex_list_raises:
+            raise RuntimeError("perpDexs down")
+        return list(self.dex_list)
+
+    def get_orders(self, api_url, address, dexs=None):
+        self.seen_dexs.append(list(dexs) if dexs is not None else None)
         return list(self.orders), set(self.order_failed_dexs)
 
-    def get_state(self, api_url, address):
+    def get_state(self, api_url, address, dexs=None):
+        self.seen_dexs.append(list(dexs) if dexs is not None else None)
         if self.state_raises:
             raise RuntimeError("default dex down")
         return {"account_value": 0.0, "positions": dict(self.positions),
@@ -51,6 +61,7 @@ def wired(monkeypatch):
     def _wire(book):
         monkeypatch.setattr(flatten, "get_trader_open_orders", book.get_orders)
         monkeypatch.setattr(flatten, "get_my_state", book.get_state)
+        monkeypatch.setattr(flatten, "list_perp_dexs", book.list_dexs)
     return _wire
 
 
@@ -187,3 +198,40 @@ def test_until_flat_survives_a_round_that_raises(wired, tg_rec, monkeypatch):
     assert rounds == 2
     assert len(tg_rec["alert_error"]) == 1
     assert tg_rec["alert_flatten_done"] == [((2,), {})]
+
+
+def test_reads_every_listed_dex(wired, tg_rec):
+    book = Book()
+    book.dex_list = ["xyz", "flx", "io"]
+    wired(book)
+    flatten.flatten_account(FakeTrader(book), "api", "0xme", sleep_fn=_no_sleep)
+    assert book.seen_dexs                                      # 有讀過
+    assert all(sorted(d) == ["flx", "io", "xyz"] for d in book.seen_dexs)
+
+
+def test_dex_list_failure_is_not_flat_and_falls_back(wired, tg_rec):
+    book = Book()
+    book.dex_list_raises = True
+    wired(book)
+    res = flatten.flatten_account(FakeTrader(book), "api", "0xme", sleep_fn=_no_sleep)
+    assert res.flat is False
+    assert "dex清單" in res.read_failed
+    assert all("xyz" in d for d in book.seen_dexs)             # 退回至少含 xyz
+
+
+def test_position_in_non_default_dex_is_closed(wired, tg_rec):
+    book = Book(positions={"flx:FOO": {"side": "short", "size": 3.0, "unrealized_pnl": 0.0}})
+    wired(book)
+    t = FakeTrader(book)
+    res = flatten.flatten_account(t, "api", "0xme", sleep_fn=_no_sleep)
+    assert ("close", "flx:FOO", False, 3.0) in t.calls
+    assert res.flat is True
+
+
+def test_stuck_position_in_foreign_dex_keeps_not_flat(wired, tg_rec):
+    book = Book(positions={"flx:FOO": {"side": "long", "size": 1.0, "unrealized_pnl": 0.0}})
+    book.stuck = {"flx:FOO"}
+    wired(book)
+    res = flatten.flatten_account(FakeTrader(book), "api", "0xme", sleep_fn=_no_sleep)
+    assert res.flat is False
+    assert list(res.remaining_positions) == ["flx:FOO"]

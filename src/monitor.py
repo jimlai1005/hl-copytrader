@@ -71,7 +71,15 @@ def _spot_usdc(api_url: str, address: str) -> float:
         return 0.0
 
 
-def get_trader_state(api_url: str, address: str, include_spot: bool = False) -> dict:
+def list_perp_dexs(api_url: str) -> list:
+    """目前所有「非預設」perp dex 的名稱（perpDexs 回傳 list，第一項 None＝預設 dex，略過）。
+    查詢失敗由呼叫端處理（拋例外）。"""
+    data = _post(api_url, {"type": "perpDexs"})
+    return [d["name"] for d in data if isinstance(d, dict) and d.get("name")]
+
+
+def get_trader_state(api_url: str, address: str, include_spot: bool = False,
+                     dexs: Optional[list] = None) -> dict:
     """
     回傳交易員的帳戶狀態，包含所有 DEX 的倉位。
     結構:
@@ -86,6 +94,7 @@ def get_trader_state(api_url: str, address: str, include_spot: bool = False) -> 
     對 unified 與一般帳戶都正確；一般帳戶各 DEX accountValue 即各自 perp 權益。
 
     include_spot=True 時額外加 spot 錢包 USDC（僅在 spot 未折入 accountValue 的非 unified 情境需要）。
+    dexs=None 沿用 EXTRA_DEXS；清倉讀回傳入全部 dex。
     """
     # 1. 預設 perp DEX：accountValue 與倉位
     data = _post(api_url, {"type": "clearinghouseState", "user": address})
@@ -94,7 +103,7 @@ def get_trader_state(api_url: str, address: str, include_spot: bool = False) -> 
 
     # 2. 額外 DEX（xyz 美股）：accountValue 加總；查詢失敗記錄該 DEX
     failed_dexs = set()
-    for dex in EXTRA_DEXS:
+    for dex in (EXTRA_DEXS if dexs is None else dexs):
         try:
             dex_data = _post(api_url, {
                 "type": "clearinghouseState",
@@ -117,9 +126,9 @@ def get_trader_state(api_url: str, address: str, include_spot: bool = False) -> 
     }
 
 
-def get_my_state(api_url: str, address: str) -> dict:
+def get_my_state(api_url: str, address: str, dexs: Optional[list] = None) -> dict:
     """查詢自己的帳戶。account_value = Σ各 DEX accountValue（unified 下已含 spot 抵押品）。"""
-    return get_trader_state(api_url, address, include_spot=False)
+    return get_trader_state(api_url, address, include_spot=False, dexs=dexs)
 
 
 def get_account_equity(api_url: str, address: str) -> tuple:
@@ -212,7 +221,7 @@ def _parse_orders(orders_raw: list, dex: str = "") -> list:
     return result
 
 
-def get_trader_open_orders(api_url: str, address: str) -> tuple:
+def get_trader_open_orders(api_url: str, address: str, dexs: Optional[list] = None) -> tuple:
     """取得交易員所有未成交掛單。回傳 (orders, failed_dexs)。"""
     orders = []
     failed_dexs = set()
@@ -221,7 +230,7 @@ def get_trader_open_orders(api_url: str, address: str) -> tuple:
     except Exception as e:
         logger.warning(f"查詢預設 DEX 掛單失敗: {e}")
         failed_dexs.add("")
-    for dex in EXTRA_DEXS:
+    for dex in (EXTRA_DEXS if dexs is None else dexs):
         try:
             dex_data = _post(api_url, {"type": "frontendOpenOrders", "user": address, "dex": dex})
             orders.extend(_parse_orders(dex_data, dex=dex))

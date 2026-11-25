@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import telegram as tg
-from .monitor import get_my_state, get_trader_open_orders
+from .monitor import EXTRA_DEXS, get_my_state, get_trader_open_orders, list_perp_dexs
 
 logger = logging.getLogger(__name__)
 
@@ -28,17 +28,24 @@ class FlattenResult:
 
 
 def _read_book(api_url: str, address: str) -> tuple:
-    """讀我方掛單與部位。回傳 (orders, positions, read_failed)。
+    """讀我方掛單與部位（涵蓋 perpDexs 列出的全部 dex）。回傳 (orders, positions, read_failed)。
 
     read_failed 非空代表這次讀值不完整，呼叫端不得據此判定「已清空」。
+    perpDexs 讀不到時退回「EXTRA_DEXS ∪ {xyz}」繼續讀，但仍記為讀取失敗。
     """
     read_failed = []
-    orders, failed = get_trader_open_orders(api_url, address)
+    try:
+        dexs = list(list_perp_dexs(api_url))
+    except Exception as e:
+        logger.error(f"[清倉] 讀取 perp dex 清單失敗: {e}")
+        read_failed.append("dex清單")
+        dexs = sorted(set(EXTRA_DEXS) | {"xyz"})
+    orders, failed = get_trader_open_orders(api_url, address, dexs=dexs)
     for dex in sorted(failed):
         read_failed.append(f"掛單:{dex or '預設'}")
     positions = {}
     try:
-        state = get_my_state(api_url, address)
+        state = get_my_state(api_url, address, dexs=dexs)
         positions = dict(state.get("positions", {}))
         for dex in sorted(state.get("failed_dexs", set())):
             read_failed.append(f"部位:{dex or '預設'}")

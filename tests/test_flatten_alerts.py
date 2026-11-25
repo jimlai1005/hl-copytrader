@@ -42,6 +42,7 @@ def test_alert_flatten_incomplete_lists_residual(monkeypatch):
     assert "xyz:NVDA" in text and "long" in text and "2.57" in text
     assert "剩餘掛單：</b>1" in text
     assert "掛單:xyz" in text
+    assert "手動平倉" in text
     assert kw.get("retries") == 2
     assert kw.get("dedup_key") == "flatten_incomplete:xyz:NVDA|1|掛單:xyz"
 

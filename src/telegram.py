@@ -320,7 +320,9 @@ def alert_flatten_incomplete(round_no: int, remaining_positions: dict,
         f"<b>剩餘部位：</b>{pos_txt}\n"
         f"<b>剩餘掛單：</b>{remaining_orders}\n"
         f"<b>讀取失敗：</b>{failed_txt}\n"
-        f"60 秒後自動重試，清空前不會退出",
+        f"60 秒後自動重試，清空前不會退出。\n"
+        f"若某部位反覆平不掉（例如休市，或在機器人不支援的 dex），請到交易所手動平倉；"
+        f"平完後機器人會自動確認並退出",
         dedup_key=f"flatten_incomplete:{key}",
         retries=2,
     )
