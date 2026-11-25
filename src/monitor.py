@@ -3,8 +3,9 @@
 支援預設 perp DEX 與 xyz DEX（美股永續）。
 """
 import logging
+import math
 import requests
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 from .config import ENABLE_XYZ
 
@@ -131,24 +132,45 @@ def get_my_state(api_url: str, address: str, dexs: Optional[list] = None) -> dic
     return get_trader_state(api_url, address, include_spot=False, dexs=dexs)
 
 
-def get_account_equity(api_url: str, address: str) -> tuple:
-    """
-    回傳 (E, P)：當前總淨值 E，與「剔除資金流」後的近期高點 P。供回撤熔斷使用。
+class AccountEquity(NamedTuple):
+    """回撤熔斷用的帳戶淨值讀值（同一次 portfolio 呼叫、同一列 week）。
 
-    為何不直接用 accountValueHistory 的週高點：該序列含入金／出金／轉帳，
-    使用者一週內轉出 >20% 資金會被誤判成回撤並觸發清倉（工程原則 #1 事故 #4 同型）。
-    同一個 portfolio 回應的 week 列另有 pnlHistory（不含資金流的累計損益），
-    與 accountValueHistory 逐點同一組時間戳（實測：無資金流時 AV − pnl 恆為常數，
+    equity      真實總淨值（week 列末點）；本金基準／顯示用，**不可**拿來算回撤。
+    adj_current 剔除資金流後的「當前」；adj_peak 剔除資金流後的「高點」。
+                回撤 dd = (adj_peak − adj_current) / adj_peak，對入金／提領不變。
+    無效讀值＝AccountEquity(0.0, 0.0, 0.0)。
+    """
+    equity: float
+    adj_current: float
+    adj_peak: float
+
+
+_INVALID_EQUITY = AccountEquity(0.0, 0.0, 0.0)
+_EQUITY_EPS = 1e-9
+
+
+def get_account_equity(api_url: str, address: str) -> AccountEquity:
+    """
+    回撤熔斷用的淨值讀值，對入金／出金／轉帳不變（工程原則 #1 事故 #4 同型）。
+
+    accountValueHistory 含資金流；同一個 portfolio week 列的 pnlHistory 是不含資金流的
+    累計損益，且與前者逐點同一組時間戳（實測：無資金流時 AV − pnl 恆為常數，
     有資金流時恰好跳階＝資金流金額）。兩者取自同一次呼叫、同一列，basis 一致。
 
-        L = max_i(pnl_i) − pnl_last        自週內損益高點以來的損失（≥ 0）
-        E = av_last
-        P = E + L                          若這段損失沒發生、資金流照舊時的淨值
-        dd = (P − E) / P = L / (E + L)
+        E  = AV_last
+        π* = max(pnl)；k = 最後一個達到 π* 的索引；B = AV_k（損益高點當時的淨值）
+        L  = π* − pnl_last                         自損益高點以來的交易損失（≥ 0）
+        P' = max(B, E + L)                         分母
+        E' = max(P' − L, ε)；dd = L / P'
 
-    無資金流時 P 恰等於 max(av)，與舊算法同值。只用 week 列（pnl 的基準是該列起點，
-    不可跨列混用）。任何異常（缺 week 列／缺 pnlHistory／兩序列長度或時間戳不一致／
-    非數值／網路失敗）回 (0.0, 0.0)＝無效讀值（讀不到錢 ≠ 錢虧光，由 DrawdownGuard 不計數）。
+    提領發生在高點之後 → E + L < B → 分母為 B，dd 與提領額無關；
+    入金發生在高點之後 → E + L > B → 分母為 E + L，入金不會放大小虧損；
+    無資金流時 E + L = B，P' 恰等於 max(AV)，與舊算法同值。
+    E' 有下限 ε：損失 ≥ 全部高點淨值（帳戶全毀）時 dd ≈ 1 → 判為超標，而不是無效讀值。
+
+    只用 week 列（pnl 基準是該列起點，不可跨列混用）。任何異常（缺 week 列／缺 pnlHistory／
+    長度或時間戳不一致／任一數值非有限／B ≤ 0／網路失敗）回 AccountEquity(0,0,0)＝無效讀值
+    （讀不到錢 ≠ 錢虧光，由 DrawdownGuard 不計數）。
     """
     try:
         pf = _post(api_url, {"type": "portfolio", "user": address})
@@ -157,18 +179,28 @@ def get_account_equity(api_url: str, address: str) -> tuple:
             None,
         )
         if not isinstance(week, dict):
-            return 0.0, 0.0
+            return _INVALID_EQUITY
         av = week.get("accountValueHistory") or []
         pnl = week.get("pnlHistory") or []
         if not av or len(av) != len(pnl) or any(a[0] != p[0] for a, p in zip(av, pnl)):
-            return 0.0, 0.0
-        current = float(av[-1][1])
+            return _INVALID_EQUITY
+        avs = [float(a[1]) for a in av]
         pnls = [float(p[1]) for p in pnl]
-        loss = max(pnls) - pnls[-1]
-        return current, current + loss
+        if not all(math.isfinite(x) for x in avs + pnls):
+            return _INVALID_EQUITY
+        equity = avs[-1]
+        peak_pnl = max(pnls)
+        k = max(i for i, v in enumerate(pnls) if v == peak_pnl)
+        base = avs[k]
+        if base <= 0:
+            return _INVALID_EQUITY
+        loss = peak_pnl - pnls[-1]
+        adj_peak = max(base, equity + loss)
+        adj_current = max(adj_peak - loss, _EQUITY_EPS)
+        return AccountEquity(equity, adj_current, adj_peak)
     except Exception as e:
         logger.warning(f"取得帳戶淨值/高點失敗: {e}")
-        return 0.0, 0.0
+        return _INVALID_EQUITY
 
 
 def get_request_capacity(api_url: str, address: str) -> Optional[int]:

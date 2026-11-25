@@ -278,8 +278,8 @@ def alert_drawdown(current_value: float, peak: float, drawdown_pct: float) -> No
     _send(
         f"【警告】帳戶回撤超過上限，已停止跟單，開始自動清倉！ 🛑\n"
         f"<b>時間：</b>{_now()}\n"
-        f"<b>近期高點：</b>${peak:,.2f}\n"
-        f"<b>當前帳戶：</b>${current_value:,.2f}\n"
+        f"<b>近期高點（剔除出入金）：</b>${peak:,.2f}\n"
+        f"<b>當前帳戶（剔除出入金）：</b>${current_value:,.2f}\n"
         f"<b>回撤幅度：</b>{drawdown_pct:.1%}\n"
         f"將撤掉全部掛單並市價平掉全部部位；清空後服務會退出，請確認後再手動重新啟動",
         retries=2,
@@ -292,8 +292,8 @@ def alert_drawdown_pending(current_value: float, peak: float, drawdown_pct: floa
     _send(
         f"【警告】帳戶回撤超過上限，確認中（{streak}/{need}）⚠️\n"
         f"<b>時間：</b>{_now()}\n"
-        f"<b>近期高點：</b>${peak:,.2f}\n"
-        f"<b>當前帳戶：</b>${current_value:,.2f}\n"
+        f"<b>近期高點（剔除出入金）：</b>${peak:,.2f}\n"
+        f"<b>當前帳戶（剔除出入金）：</b>${current_value:,.2f}\n"
         f"<b>回撤幅度：</b>{drawdown_pct:.1%}\n"
         f"已暫停開新倉與掛新單，每分鐘重讀一次；連續 {need} 次都超標將自動清倉",
         dedup_key=f"dd_pending:{streak}",

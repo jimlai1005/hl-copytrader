@@ -154,9 +154,11 @@ def run_sync(trader, is_dry_run, orders_only=False, *, guard: DrawdownGuard) -> 
     live = (not is_dry_run) and bool(WALLET_ADDRESS)
     current_equity = 0.0
     if live:
-        # E、P 取自 portfolio 同一列同一次呼叫，且 P 已剔除出入金（見 get_account_equity）。
-        current_equity, peak = get_account_equity(HL_API_URL, WALLET_ADDRESS)
-        gate = apply_drawdown_gate(guard, current_equity, peak)
+        # 回撤用 adj_current／adj_peak（同一次 portfolio 呼叫、同一列，已剔除出入金）；
+        # 本金基準仍用真實淨值 equity（見 monitor.get_account_equity）。
+        eq = get_account_equity(HL_API_URL, WALLET_ADDRESS)
+        current_equity = eq.equity
+        gate = apply_drawdown_gate(guard, eq.adj_current, eq.adj_peak)
         if gate != "ok":
             return gate
 

@@ -2,12 +2,17 @@
 from datetime import datetime
 
 import main as main_mod
-from src import drawdown
+from src import drawdown, monitor
 from src.drawdown import DrawdownGuard, apply_drawdown_gate
 
 BREACH = (790.0, 1000.0)
 OK = (900.0, 1000.0)
 BAD = (0.0, 0.0)
+
+
+def _ae(e, p):
+    """把舊測試的 (E, P) 讀值對包成 AccountEquity（無資金流：adj_current = equity）。"""
+    return monitor.AccountEquity(e, e, p)
 
 
 def _gate_rec(monkeypatch):
@@ -57,7 +62,7 @@ def _wire_run_sync(monkeypatch, equity_seq):
     monkeypatch.setattr(main_mod, "get_my_state", lambda *a, **k: {
         "account_value": 0.0, "positions": {}, "failed_dexs": set()})
     monkeypatch.setattr(main_mod, "get_my_open_orders", lambda *a, **k: [])
-    monkeypatch.setattr(main_mod, "get_account_equity", lambda *a, **k: next(it))
+    monkeypatch.setattr(main_mod, "get_account_equity", lambda *a, **k: _ae(*next(it)))
     monkeypatch.setattr(main_mod, "get_request_capacity", lambda *a, **k: None)
 
     def fake_sync(**k):
@@ -130,6 +135,37 @@ def test_idle_path_reads_equity_before_target(monkeypatch):
                         lambda *a, **k: order.append("target") or real_target(*a, **k))
     main_mod.run_sync(object(), False, guard=DrawdownGuard(0.20, 3))
     assert order[:2] == ["equity", "target"]
+
+
+def test_gate_uses_adjusted_pair_but_scale_uses_real_equity(monkeypatch):
+    """閘門吃剔除資金流後的 (adj_current, adj_peak)；本金基準仍用真實淨值（Suggestion C7）。"""
+    seen = {}
+    calls = _wire_run_sync(monkeypatch, [OK])
+    # 真實淨值 784；剔除資金流後 900/1000（dd=10%，未超標）
+    monkeypatch.setattr(main_mod, "get_account_equity",
+                        lambda *a, **k: monitor.AccountEquity(784.0, 900.0, 1000.0))
+
+    def fake_sync(**k):
+        seen["my_state"] = k["my_state"]
+        return {"placed": 0, "cancelled": 0, "modified": 0, "pos_actions": [],
+                "sync_failed": False, "scale": 0.0, "eff_lev": 0.0, "matched": 0,
+                "trader_equity": 0.0}
+
+    monkeypatch.setattr(main_mod, "sync_open_orders", fake_sync)
+    g = DrawdownGuard(0.20, 3)
+    assert main_mod.run_sync(object(), False, guard=g) == "ok"
+    assert seen["my_state"]["account_value"] == 784.0
+    assert g.streak == 0
+
+
+def test_withdrawal_does_not_trip_the_gate(monkeypatch):
+    """真實淨值只剩 200（提領 700 後），但剔除資金流的回撤只有 10% → 閘門放行。"""
+    _wire_run_sync(monkeypatch, [OK] * 5)
+    monkeypatch.setattr(main_mod, "get_account_equity",
+                        lambda *a, **k: monitor.AccountEquity(200.0, 900.0, 1000.0))
+    g = DrawdownGuard(0.20, 3)
+    got = [main_mod.run_sync(object(), False, guard=g) for _ in range(5)]
+    assert got == ["ok"] * 5
 
 
 # ── 排程 ────────────────────────────────────────────────────────────
