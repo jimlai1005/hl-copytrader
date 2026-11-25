@@ -124,36 +124,39 @@ def get_my_state(api_url: str, address: str) -> dict:
 
 def get_account_equity(api_url: str, address: str) -> tuple:
     """
-    回傳 (當前總淨值, 近期高點)，兩者皆取自 portfolio 的「總帳戶淨值」
-    （day/week 的 accountValueHistory），確保回撤的分子與分母同一基準。
+    回傳 (E, P)：當前總淨值 E，與「剔除資金流」後的近期高點 P。供回撤熔斷使用。
 
-    為何不用 clearinghouseState 的 perp accountValue、也不用 perp+spot：
-    在 unified（spot 抵押）帳戶下，總淨值既不等於 perp accountValue（那只是 perp 子帳，
-    會少算放在 spot 的抵押品 → 假性回撤），也不等於 perp+spot（spot 同時是 perp 的抵押品，
-    相加會重複計算 → 高估）。portfolio 的總列（day/week/month/allTime）才是
-    Hyperliquid 權威的帳戶淨值。
+    為何不直接用 accountValueHistory 的週高點：該序列含入金／出金／轉帳，
+    使用者一週內轉出 >20% 資金會被誤判成回撤並觸發清倉（工程原則 #1 事故 #4 同型）。
+    同一個 portfolio 回應的 week 列另有 pnlHistory（不含資金流的累計損益），
+    與 accountValueHistory 逐點同一組時間戳（實測：無資金流時 AV − pnl 恆為常數，
+    有資金流時恰好跳階＝資金流金額）。兩者取自同一次呼叫、同一列，basis 一致。
 
-    當前 = 所有總列中時間戳最新的一點；高點 = week 區間最大值。取不到回 (0.0, 0.0)。
+        L = max_i(pnl_i) − pnl_last        自週內損益高點以來的損失（≥ 0）
+        E = av_last
+        P = E + L                          若這段損失沒發生、資金流照舊時的淨值
+        dd = (P − E) / P = L / (E + L)
+
+    無資金流時 P 恰等於 max(av)，與舊算法同值。只用 week 列（pnl 的基準是該列起點，
+    不可跨列混用）。任何異常（缺 week 列／缺 pnlHistory／兩序列長度或時間戳不一致／
+    非數值／網路失敗）回 (0.0, 0.0)＝無效讀值（讀不到錢 ≠ 錢虧光，由 DrawdownGuard 不計數）。
     """
-    total_rows = {"day", "week", "month", "allTime"}
     try:
         pf = _post(api_url, {"type": "portfolio", "user": address})
-        current = 0.0
-        peak = 0.0
-        latest_ts = -1.0
-        for row in pf:
-            if not (isinstance(row, list) and len(row) == 2 and row[0] in total_rows):
-                continue
-            for ts, val in row[1].get("accountValueHistory", []):
-                v = float(val)
-                if row[0] == "week":
-                    peak = max(peak, v)
-                if float(ts) > latest_ts:
-                    latest_ts = float(ts)
-                    current = v
-        if peak <= 0.0:
-            peak = current
-        return current, peak
+        week = next(
+            (r[1] for r in pf if isinstance(r, list) and len(r) == 2 and r[0] == "week"),
+            None,
+        )
+        if not isinstance(week, dict):
+            return 0.0, 0.0
+        av = week.get("accountValueHistory") or []
+        pnl = week.get("pnlHistory") or []
+        if not av or len(av) != len(pnl) or any(a[0] != p[0] for a, p in zip(av, pnl)):
+            return 0.0, 0.0
+        current = float(av[-1][1])
+        pnls = [float(p[1]) for p in pnl]
+        loss = max(pnls) - pnls[-1]
+        return current, current + loss
     except Exception as e:
         logger.warning(f"取得帳戶淨值/高點失敗: {e}")
         return 0.0, 0.0
