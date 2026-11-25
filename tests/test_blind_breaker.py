@@ -65,3 +65,15 @@ def test_no_blind_alert_while_confirming(monkeypatch):
         assert apply_drawdown_gate(g, *BAD) == "pending"
     # 確認中的無效讀值走既有的「確認中讀不到淨值」告警（每次一則），不發失明告警
     assert all("確認中" in a[0][0] for a in rec["alert_error"])
+
+
+def test_latched_gate_keeps_returning_drawdown_without_realerting(monkeypatch):
+    rec = _rec(monkeypatch)
+    g = DrawdownGuard(0.20, 3)
+    got = [apply_drawdown_gate(g, *BREACH) for _ in range(3)]
+    assert got == ["pending", "pending", "drawdown"]
+    assert len(rec["alert_drawdown"]) == 1
+    # 清倉途中拋例外、淨值反彈：仍必須回 drawdown，且不再重複發告警
+    assert [apply_drawdown_gate(g, *OK) for _ in range(3)] == ["drawdown"] * 3
+    assert apply_drawdown_gate(g, *BAD) == "drawdown"
+    assert len(rec["alert_drawdown"]) == 1

@@ -66,3 +66,17 @@ def test_armed_while_confirming():
 def test_confirm_reads_one_trips_immediately():
     g = DrawdownGuard(0.20, 1)
     assert g.observe(*BREACH).status == "trip"
+
+
+def test_a7_trip_latches_even_if_equity_recovers():
+    g = DrawdownGuard(0.20, 3)
+    assert _run(g, [BREACH] * 3) == ["pending", "pending", "trip"]
+    assert g.tripped is True
+    assert _run(g, [OK, OK]) == ["tripped", "tripped"]
+    assert g.armed is True
+
+
+def test_a8_trip_latches_through_invalid_reads():
+    g = DrawdownGuard(0.20, 3)
+    _run(g, [BREACH] * 3)
+    assert _run(g, [BAD, BREACH]) == ["tripped", "tripped"]

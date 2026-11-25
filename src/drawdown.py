@@ -7,6 +7,7 @@
     熔斷 ⟺ 連續 confirm_reads 次有效讀值都超標
     有效且未超標 → 連續計數歸零
     無效讀值 → 不計數、不歸零（讀不到錢 ≠ 錢虧光）
+    熔斷一旦觸發即鎖存（tripped），之後讀值一律回 "tripped"，直到程序結束；清倉完成才會退出。
 """
 import logging
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ BLIND_ALERT_READS = 10   # 不在確認中時，連續這麼多次無效讀值�
 
 @dataclass(frozen=True)
 class DrawdownReading:
-    status: str       # "ok" | "pending" | "trip" | "unknown"
+    status: str       # "ok" | "pending" | "trip" | "tripped" | "unknown"
     drawdown: float   # 本次回撤比例；unknown 時為 0.0
     streak: int       # 本次觀察後的連續超標次數
     peak: float       # 本次採用的高點 P；unknown 時為 0.0
@@ -34,13 +35,16 @@ class DrawdownGuard:
         self.confirm_reads = max(1, int(confirm_reads))
         self.streak = 0
         self.unknown_streak = 0
+        self.tripped = False
 
     @property
     def armed(self) -> bool:
         """確認中（已有至少一次超標、尚未歸零）。"""
-        return self.streak > 0
+        return self.streak > 0 or self.tripped
 
     def observe(self, current: float, peak: float) -> DrawdownReading:
+        if self.tripped:
+            return DrawdownReading("tripped", 0.0, self.streak, 0.0)
         if current <= 0 or peak <= 0:
             self.unknown_streak += 1
             return DrawdownReading("unknown", 0.0, self.streak, 0.0)
@@ -50,6 +54,8 @@ class DrawdownGuard:
         if dd > self.limit:
             self.streak += 1
             status = "trip" if self.streak >= self.confirm_reads else "pending"
+            if status == "trip":
+                self.tripped = True
             return DrawdownReading(status, dd, self.streak, p)
         self.streak = 0
         return DrawdownReading("ok", dd, 0, p)
@@ -61,6 +67,9 @@ def apply_drawdown_gate(guard: DrawdownGuard, current: float, peak: float) -> st
     "pending" 的意思是本輪不得同步（不開新倉、不掛新單）。
     """
     r = guard.observe(current, peak)
+    if r.status == "tripped":
+        logger.error("熔斷已觸發、清倉尚未完成：維持清倉（不受淨值反彈影響）")
+        return "drawdown"
     if r.status == "trip":
         logger.error(
             f"帳戶回撤 {r.drawdown:.1%}（高點 ${r.peak:,.0f} → 現值 ${current:,.0f}）"
