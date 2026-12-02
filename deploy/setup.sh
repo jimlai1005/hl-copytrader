@@ -71,8 +71,8 @@ fi
 PYVER=$("$PYTHON_BIN" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
 PYMAJ=$(echo "$PYVER" | cut -d. -f1)
 PYMIN=$(echo "$PYVER" | cut -d. -f2)
-{ [[ "$PYMAJ" -ge 3 ]] && [[ "$PYMIN" -ge 8 ]]; } || {
-    err "需要 Python 3.8+，目前版本：$PYVER"
+{ [[ "$PYMAJ" -gt 3 ]] || { [[ "$PYMAJ" -eq 3 ]] && [[ "$PYMIN" -ge 12 ]]; }; } || {
+    err "需要 Python 3.12+（Ubuntu 24.04 內建即為 3.12），目前版本：$PYVER"
     exit 1
 }
 info "Python $PYVER"

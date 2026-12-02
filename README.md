@@ -34,7 +34,7 @@ Hyperliquid 跟單機器人 —— 以「**掛單鏡像（open-orders mirror）+
 
 ## 安裝與設定
 
-需求：Python 3.9+
+需求：Python 3.12+（正式伺服器為 Ubuntu 24.04 內建的 3.12，CI 也只測 3.12；macOS 內建的 3.9 不再支援，請用 `uv venv --python 3.12` 或 `brew install python@3.12` 建 venv）
 
 ```bash
 git clone git@github.com:jimlai1005/hl-copytrader.git
